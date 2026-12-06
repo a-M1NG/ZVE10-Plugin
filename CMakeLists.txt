@@ -83,6 +83,7 @@ if(NOT ZVP_BUILD_HOST_TESTS)
     add_library(zve10plugin SHARED
         ${ZVP_LOGIC_SOURCES}
         src/zvp_mtf_trampoline.S
+        src/zvp_hires_trampoline.S
         ${ZVP_FONT_SOURCES}
         src/zvp_native_bridge.c
         src/zvp_lvgl_port.c

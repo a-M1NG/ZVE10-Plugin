@@ -2423,8 +2423,13 @@ int zvp_bridge_init_hires_ops(zvp_hires_platform_ops_t *out_ops)
         return -1;
     }
     memset(out_ops, 0, sizeof(*out_ops));
-    out_ops->phys_read  = craw_phys_read;
-    out_ops->phys_write = craw_phys_write;
+    out_ops->phys_read        = craw_phys_read;
+    out_ops->phys_write       = craw_phys_write;
+    out_ops->find_module_base = plat_find_module_base;
+    out_ops->read_mem         = plat_read_mem;
+    out_ops->write_mem        = plat_write_mem;
+    out_ops->is_bypassed      = zvp_runtime_is_bypassed;
+    out_ops->log_msg          = craw_log_msg;
     return 0;
 }
 

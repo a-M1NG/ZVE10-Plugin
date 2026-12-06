@@ -3524,7 +3524,7 @@ static void test_hires_49k_oversample_and_guards(void)
     const zvp_hires_site_t *sites = zvp_hires_get_sites(&cnt);
     assert(sites != NULL);
     assert(cnt == ZVP_HIRES_SITE_COUNT);
-    assert(cnt == 32u);
+    assert(cnt == 33u);
     for (uint32_t i = 0u; i < cnt; i++) {
         assert(sites[i].len > 0u && sites[i].len <= ZVP_HIRES_MAX_SITE_BYTES);
         assert(((sites[i].pa & 0xFFFu) + sites[i].len) <= 0x1000u);
@@ -3532,8 +3532,8 @@ static void test_hires_49k_oversample_and_guards(void)
     }
 
     zvp_hires_platform_ops_t ops = {
-        mock_hires_phys_read,
-        mock_hires_phys_write
+        .phys_read = mock_hires_phys_read,
+        .phys_write = mock_hires_phys_write
     };
     zvp_hires_ctx_t ctx;
 
@@ -3556,16 +3556,16 @@ static void test_hires_49k_oversample_and_guards(void)
     assert(ctx.last_err_site == 6);
     assert(g_mock_hires.write_calls == 0u);
 
-    /* 4. 正常热切换 100M (写入 8/11 位点) -> 150M (补写 3 位点) -> 回切 100M (码率位点 7/8/9 退回 stock) -> 关闭全还原 */
+    /* 4. 正常热切换 100M (写入 9 位点) -> 150M (补写 3 位点) -> 回切 100M (码率位点 7/8/9 退回 stock) -> 关闭全还原 */
     mock_hires_reset();
     zvp_hires_init(&ctx, &ops);
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_100M) == 0);
     assert(zvp_hires_is_enabled(&ctx));
     assert(ctx.mode == ZVP_HIRES_MODE_49K_100M);
     assert(ctx.last_err == ZVP_HIRES_ERR_NONE);
-    assert(ctx.last_written == 8u);
+    assert(ctx.last_written == 9u);
     for (uint32_t i = 0u; i < cnt; i++) {
-        const uint8_t *exp = (i < ZVP_HIRES_CORE_SITE_COUNT && i != 7u && i != 8u && i != 9u)
+        const uint8_t *exp = ((i < ZVP_HIRES_CORE_SITE_COUNT || i == ZVP_HIRES_MP4_DIM_SITE) && i != 7u && i != 8u && i != 9u)
             ? sites[i].patched : sites[i].stock;
         assert(memcmp(g_mock_hires.site_buf[i], exp, sites[i].len) == 0);
     }
@@ -3574,7 +3574,7 @@ static void test_hires_49k_oversample_and_guards(void)
     assert(ctx.mode == ZVP_HIRES_MODE_49K_150M);
     assert(ctx.last_written == 3u);
     for (uint32_t i = 0u; i < cnt; i++) {
-        const uint8_t *exp = (i < ZVP_HIRES_CORE_SITE_COUNT) ? sites[i].patched : sites[i].stock;
+        const uint8_t *exp = (i < ZVP_HIRES_CORE_SITE_COUNT || i == ZVP_HIRES_MP4_DIM_SITE) ? sites[i].patched : sites[i].stock;
         assert(memcmp(g_mock_hires.site_buf[i], exp, sites[i].len) == 0);
     }
 
@@ -3587,16 +3587,16 @@ static void test_hires_49k_oversample_and_guards(void)
     assert(ctx.mode == ZVP_HIRES_MODE_49K_100M);
     assert(ctx.last_written == 3u);
     for (uint32_t i = 0u; i < cnt; i++) {
-        const uint8_t *exp = (i < ZVP_HIRES_CORE_SITE_COUNT && i != 7u && i != 8u && i != 9u)
+        const uint8_t *exp = ((i < ZVP_HIRES_CORE_SITE_COUNT || i == ZVP_HIRES_MP4_DIM_SITE) && i != 7u && i != 8u && i != 9u)
             ? sites[i].patched : sites[i].stock;
         assert(memcmp(g_mock_hires.site_buf[i], exp, sites[i].len) == 0);
     }
 
-    /* 4.5 切到 4.9K 超采 4K 8-bit 150M：8 个 1080p 4:2:2 位点回退原厂，仅 3 个码率位点激活 */
+    /* 4.5 切到 4.9K 超采 4K 8-bit 150M：9 个 1080p 位点（含 MP4 容器钳位）回退原厂，仅 3 个码率位点激活 */
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_4K_150M) == 0);
     assert(zvp_hires_is_enabled(&ctx));
     assert(ctx.mode == ZVP_HIRES_MODE_49K_4K_150M);
-    assert(ctx.last_written == 11u);
+    assert(ctx.last_written == 12u);
     for (uint32_t i = 0u; i < cnt; i++) {
         const uint8_t *exp = (i == 7u || i == 8u || i == 9u) ? sites[i].patched : sites[i].stock;
         assert(memcmp(g_mock_hires.site_buf[i], exp, sites[i].len) == 0);
@@ -3609,7 +3609,7 @@ static void test_hires_49k_oversample_and_guards(void)
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_200M) == 0);
     assert(zvp_hires_is_enabled(&ctx));
     assert(ctx.mode == ZVP_HIRES_MODE_49K_200M);
-    assert(ctx.last_written == 11u);
+    assert(ctx.last_written == 12u);
     assert(memcmp(g_mock_hires.site_buf[7], r200_7, 4u) == 0);
     assert(memcmp(g_mock_hires.site_buf[8], r200_8, 4u) == 0);
     assert(memcmp(g_mock_hires.site_buf[9], r200_9, 4u) == 0);
@@ -3648,23 +3648,23 @@ static void test_hires_49k_oversample_and_guards(void)
     assert(memcmp(g_mock_hires.site_buf[9], r200_9, 4u) == 0);
     assert(memcmp(g_mock_hires.site_buf[10], b8_site10, 6u) == 0);
 
-    /* 8-bit 4:2:2 200M 直接切回 10-bit 4:2:2 100M (位点 6/7/8/9/10 共 5 处)，从 100M shutdown 应还原 8 处 */
+    /* 8-bit 4:2:2 200M 直接切回 10-bit 4:2:2 100M (位点 6/7/8/9/10 共 5 处)，从 100M shutdown 应还原 9 处 */
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_100M) == 0);
     assert(ctx.last_written == 5u);
 
     assert(zvp_hires_shutdown(&ctx) == 0);
     assert(!zvp_hires_is_enabled(&ctx));
     assert(ctx.last_err == ZVP_HIRES_ERR_NONE);
-    assert(ctx.last_written == 8u);
+    assert(ctx.last_written == 9u);
     for (uint32_t i = 0u; i < cnt; i++) {
         assert(memcmp(g_mock_hires.site_buf[i], sites[i].stock, sites[i].len) == 0);
     }
 
-    /* 再验证从 8-bit 4:2:2 200M shutdown 应全量还原 11 处 */
+    /* 再验证从 8-bit 4:2:2 200M shutdown 应全量还原 12 处 */
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_8B_200M) == 0);
-    assert(ctx.last_written == 11u);
+    assert(ctx.last_written == 12u);
     assert(zvp_hires_shutdown(&ctx) == 0);
-    assert(ctx.last_written == 11u);
+    assert(ctx.last_written == 12u);
     for (uint32_t i = 0u; i < cnt; i++) {
         assert(memcmp(g_mock_hires.site_buf[i], sites[i].stock, sites[i].len) == 0);
     }
@@ -3693,13 +3693,15 @@ static void test_hires_49k_oversample_and_guards(void)
     assert(memcmp(g_mock_hires.site_buf[18], sites[18].stock, 20u) == 0);  /* HD 保持 50M */
     assert(memcmp(g_mock_hires.site_buf[26], sites[26].patched, 6u) == 0); /* 4K row 1 同步 10b422 */
 
-    /* 4.10 切到 HD 8-bit 4:2:2 200M 再直接切回 4.9K 10-bit 150M，校验 HD 与 SSYC .bss 还原 */
+    /* 4.10 切到 HD 8-bit 4:2:2 200M 再直接切回 4.9K 10-bit 150M，校验 HD 与 SSYC .bss 还原，MP4 容器钳位位点保持激活 */
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_HD_8B_422_200M) == 0);
+    assert(memcmp(g_mock_hires.site_buf[ZVP_HIRES_MP4_DIM_SITE], sites[ZVP_HIRES_MP4_DIM_SITE].patched, sites[ZVP_HIRES_MP4_DIM_SITE].len) == 0);
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_150M) == 0);
     assert(zvp_hires_is_49k_mode(ctx.mode));
-    for (uint32_t i = 11u; i < cnt; i++) {
+    for (uint32_t i = 11u; i < ZVP_HIRES_MP4_DIM_SITE; i++) {
         assert(memcmp(g_mock_hires.site_buf[i], sites[i].stock, sites[i].len) == 0);
     }
+    assert(memcmp(g_mock_hires.site_buf[ZVP_HIRES_MP4_DIM_SITE], sites[ZVP_HIRES_MP4_DIM_SITE].patched, sites[ZVP_HIRES_MP4_DIM_SITE].len) == 0);
     assert(zvp_hires_shutdown(&ctx) == 0);
     for (uint32_t i = 0u; i < cnt; i++) {
         assert(memcmp(g_mock_hires.site_buf[i], sites[i].stock, sites[i].len) == 0);
@@ -3728,6 +3730,209 @@ static void test_hires_49k_oversample_and_guards(void)
     assert(zvp_hires_required_movie_spec(ZVP_HIRES_MODE_OFF, ZVP_OPENGATE_MODE_2K_FULL_30P) == ZVP_MOVIE_SPEC_HD_30P);
     assert(zvp_hires_required_movie_spec(ZVP_HIRES_MODE_OFF, ZVP_OPENGATE_MODE_51K_32) == ZVP_MOVIE_SPEC_4K_30P);
     assert(zvp_hires_required_movie_spec(ZVP_HIRES_MODE_HD_8B_422_50M, ZVP_OPENGATE_MODE_OFF) == ZVP_MOVIE_SPEC_HD_30P);
+}
+
+typedef struct mock_libmpr_mem {
+    uintptr_t fake_base;
+    uint8_t   prologue[8];
+    uint32_t  log_ptr;
+    uint32_t *resume_slot;
+    uint32_t *log_slot;
+    bool      bypassed;
+    uint32_t  seen_w;
+    uint32_t  seen_h;
+    void     *seen_self;
+    uint32_t  call_cnt;
+} mock_libmpr_mem_t;
+
+static mock_libmpr_mem_t g_mock_mpr;
+
+static uintptr_t mock_mpr_find_base(const char *soname)
+{
+    if (soname && strcmp(soname, "libmpr.so") == 0) {
+        return g_mock_mpr.fake_base;
+    }
+    return 0u;
+}
+
+static int mock_mpr_read_mem(uintptr_t addr, void *out_buf, size_t len)
+{
+    if (!out_buf) return -1;
+    if (g_mock_mpr.fake_base != 0u &&
+        addr == g_mock_mpr.fake_base + ZVP_HIRES_LIBMPR_SETPARAM_OFF &&
+        len == sizeof(g_mock_mpr.prologue)) {
+        memcpy(out_buf, g_mock_mpr.prologue, len);
+        return 0;
+    }
+    if (g_mock_mpr.fake_base != 0u &&
+        addr == g_mock_mpr.fake_base + ZVP_HIRES_LIBMPR_SETPARAM_LOG_OFF &&
+        len == sizeof(g_mock_mpr.log_ptr)) {
+        memcpy(out_buf, &g_mock_mpr.log_ptr, len);
+        return 0;
+    }
+    return -1;
+}
+
+static int mock_mpr_write_mem(uintptr_t addr, const void *in_buf, size_t len)
+{
+    if (!in_buf) return -1;
+    if (g_mock_mpr.fake_base != 0u &&
+        addr == g_mock_mpr.fake_base + ZVP_HIRES_LIBMPR_SETPARAM_OFF &&
+        len == sizeof(g_mock_mpr.prologue)) {
+        memcpy(g_mock_mpr.prologue, in_buf, len);
+        return 0;
+    }
+    if (g_mock_mpr.resume_slot && addr == (uintptr_t)g_mock_mpr.resume_slot && len == sizeof(uint32_t)) {
+        memcpy(g_mock_mpr.resume_slot, in_buf, len);
+        return 0;
+    }
+    if (g_mock_mpr.log_slot && addr == (uintptr_t)g_mock_mpr.log_slot && len == sizeof(uint32_t)) {
+        memcpy(g_mock_mpr.log_slot, in_buf, len);
+        return 0;
+    }
+    return -1;
+}
+
+static bool mock_mpr_is_bypassed(void)
+{
+    return g_mock_mpr.bypassed;
+}
+
+static int mock_mpr_orig_set_param(void *self, const uint8_t *param)
+{
+    g_mock_mpr.call_cnt++;
+    g_mock_mpr.seen_self = self;
+    if (param) {
+        uint32_t w = 0u, h = 0u;
+        memcpy(&w, param + ZVP_HIRES_WRITER_PARAM_W_OFF, 4u);
+        memcpy(&h, param + ZVP_HIRES_WRITER_PARAM_H_OFF, 4u);
+        g_mock_mpr.seen_w = w;
+        g_mock_mpr.seen_h = h;
+    }
+    return 0;
+}
+
+static void mock_mpr_wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t mock_mpr_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void test_hires_writer_container_hook(void)
+{
+    /* 1. 模式门控矩阵验证：仅 4.9K->1080p 与含 APL0 的 422 同步模式修正容器，4K 150M / OFF / HD 420 不触发 */
+    assert(!zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_OFF));
+    assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_49K_100M));
+    assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_49K_150M));
+    assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_49K_200M));
+    assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_49K_8B_100M));
+    assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_49K_8B_150M));
+    assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_49K_8B_200M));
+    assert(!zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_49K_4K_150M));
+    assert(!zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_HD_8B_420_100M));
+    assert(!zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_HD_8B_420_150M));
+    assert(!zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_HD_8B_420_200M));
+    assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_HD_10B_422_150M));
+
+    /* 2. 纯改写辅助函数边界验证 */
+    uint8_t p[ZVP_HIRES_WRITER_PARAM_SIZE];
+    memset(p, 0, sizeof(p));
+    mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_W_OFF, 3840u);
+    mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_H_OFF, 2160u);
+    assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_OFF, p, sizeof(p), false));
+    assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_4K_150M, p, sizeof(p), false));
+    assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_150M, p, sizeof(p), true));
+    assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_150M, p, 16u, false));
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_W_OFF) == 3840u);
+
+    assert(zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_8B_150M, p, sizeof(p), false));
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_W_OFF) == 1920u);
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_H_OFF) == 1080u);
+    assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_8B_150M, p, sizeof(p), false));
+
+    /* 3. 内联钩子 Fail-Closed 序言校验与完整挂载/触发/回滚闭环 */
+    static const uint8_t stock_prolog[8] = { 0xF8u, 0xB5u, 0x04u, 0x46u, 0x00u, 0xAFu, 0x9Au, 0x48u };
+    memset(&g_mock_mpr, 0, sizeof(g_mock_mpr));
+    zvp_hires_host_set_orig_cb(mock_mpr_orig_set_param, &g_mock_mpr.resume_slot, &g_mock_mpr.log_slot);
+    g_mock_mpr.fake_base = (uintptr_t)0x41000000u;
+    g_mock_mpr.log_ptr = 0x41A99AE4u;
+    memcpy(g_mock_mpr.prologue, stock_prolog, 8u);
+    g_mock_mpr.prologue[0] = 0xFFu; /* 故意破坏第 0 字节触发 Fail-Closed */
+
+    mock_hires_reset();
+    zvp_hires_platform_ops_t ops = {
+        .phys_read = mock_hires_phys_read,
+        .phys_write = mock_hires_phys_write,
+        .find_module_base = mock_mpr_find_base,
+        .read_mem = mock_mpr_read_mem,
+        .write_mem = mock_mpr_write_mem,
+        .is_bypassed = mock_mpr_is_bypassed
+    };
+    zvp_hires_ctx_t ctx;
+    zvp_hires_init(&ctx, &ops);
+    assert(!ctx.writer_hook_installed);
+    assert(g_mock_mpr.prologue[0] == 0xFFu);
+
+    /* 恢复合法序言后挂载成功 */
+    memcpy(g_mock_mpr.prologue, stock_prolog, 8u);
+    assert(zvp_hires_ensure_writer_hook(&ctx) == 0);
+    assert(ctx.writer_hook_installed);
+    assert(g_mock_mpr.prologue[0] == 0xDFu && g_mock_mpr.prologue[1] == 0xF8u);
+    assert(*g_mock_mpr.resume_slot == ((uint32_t)(g_mock_mpr.fake_base + ZVP_HIRES_LIBMPR_SETPARAM_OFF + 8u) | 1u));
+    assert(*g_mock_mpr.log_slot == g_mock_mpr.log_ptr);
+    /* 幂等二次检查 */
+    assert(zvp_hires_ensure_writer_hook(&ctx) == 0);
+
+    uint8_t caller_param[ZVP_HIRES_WRITER_PARAM_SIZE];
+    memset(caller_param, 0, sizeof(caller_param));
+    mock_mpr_wr32(caller_param + ZVP_HIRES_WRITER_PARAM_W_OFF, 3840u);
+    mock_mpr_wr32(caller_param + ZVP_HIRES_WRITER_PARAM_H_OFF, 2160u);
+    void *fake_self = (void *)(uintptr_t)0x12345678u;
+
+    /* OFF 态原样透传 3840x2160 */
+    assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_w == 3840u && g_mock_mpr.seen_h == 2160u);
+    assert(ctx.writer_hook_rewrites == 0u);
+
+    /* 4.9K -> 1080p 8-bit 150M 态：下游收到 1920x1080，且调用方缓冲区未被篡改 */
+    assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_8B_150M) == 0);
+    assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_self == fake_self);
+    assert(g_mock_mpr.seen_w == 1920u && g_mock_mpr.seen_h == 1080u);
+    assert(mock_mpr_rd32(caller_param + ZVP_HIRES_WRITER_PARAM_W_OFF) == 3840u);
+    assert(mock_mpr_rd32(caller_param + ZVP_HIRES_WRITER_PARAM_H_OFF) == 2160u);
+    assert(ctx.writer_hook_rewrites == 1u);
+
+    /* 4.9K -> 1080p 10-bit 150M 态：同样修正为 1920x1080 */
+    assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_150M) == 0);
+    assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_w == 1920u && g_mock_mpr.seen_h == 1080u);
+    assert(ctx.writer_hook_rewrites == 2u);
+
+    /* bypassed=true 时自动旁路 */
+    g_mock_mpr.bypassed = true;
+    assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_w == 3840u && g_mock_mpr.seen_h == 2160u);
+    g_mock_mpr.bypassed = false;
+
+    /* 切到 4.9K -> 4K 150M 时保留 3840x2160 */
+    assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_4K_150M) == 0);
+    assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_w == 3840u && g_mock_mpr.seen_h == 2160u);
+    assert(ctx.writer_hook_rewrites == 2u);
+
+    /* 安全卸载恢复原厂 8 字节序言 */
+    assert(zvp_hires_shutdown(&ctx) == 0);
+    zvp_hires_uninstall_writer_hook(&ctx);
+    assert(!ctx.writer_hook_installed);
+    assert(memcmp(g_mock_mpr.prologue, stock_prolog, 8u) == 0);
 }
 
 typedef struct mock_og_mem {
@@ -4022,6 +4227,7 @@ int main(void)
     test_full_reset_completeness();
     test_zoom_lever_remap();
     test_hires_49k_oversample_and_guards();
+    test_hires_writer_container_hook();
     test_opengate_32_modes_and_guards();
     printf("[通过] zvp 全部核心逻辑单元测试通过！\n");
     return 0;

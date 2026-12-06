@@ -505,6 +505,7 @@ static int zvp_runtime_full_reset_cb(void *user_data)
     int cal_rc   = zvp_color_cal_shutdown_reset(&rt->color_cal, true);
     int craw_rc  = zvp_craw_shutdown(&rt->craw);
     int hires_rc = zvp_hires_shutdown(&rt->hires);
+    zvp_hires_uninstall_writer_hook(&rt->hires);
     int og_rc    = zvp_opengate_shutdown(&rt->opengate);
     (void)zvp_bridge_restore_movie_rec_snapshot();
     rt->movie_sync_rc = 0;
@@ -944,6 +945,7 @@ static void zvp_on_process_exit(void)
     (void)zvp_color_cal_shutdown_reset(&g_rt.color_cal, false);
     (void)zvp_craw_shutdown(&g_rt.craw);
     (void)zvp_hires_shutdown(&g_rt.hires);
+    zvp_hires_uninstall_writer_hook(&g_rt.hires);
     (void)zvp_opengate_shutdown(&g_rt.opengate);
     if (!g_rt.boot_tripped && g_rt.boot_evaluated && !g_rt.guard_cleared) {
         zvp_boot_guard_mark_healthy(&s_bg_ops, ZVP_BOOT_GUARD_PATH);

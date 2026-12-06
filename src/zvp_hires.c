@@ -29,6 +29,7 @@
 #include "zvp_i18n.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -52,12 +53,13 @@
 #define HIRES_SUB_10B422   { 0x01u, 0x02u, 0x01u, 0x03u, 0x04u, 0x06u }
 #define HIRES_SUB_STK      { 0x00u, 0x01u, 0x01u, 0x03u, 0x05u, 0x07u }
 
-/* 32 个已在 ZV-E10 2.03 av-cam.bin (ORIL v4, DATA VA=0x64560700) 逐字节核对的补丁位点，
+/* 33 个已在 ZV-E10 2.03 av-cam.bin (ORIL v4, DATA VA=0x64560700) 逐字节核对的补丁位点，
  * 所有位点均位于单 4KiB 物理页内部，不跨页。
  *   - 0..10  : 4.9K 1080p/4K 核心位点 (SSYC 0x2d7 / AIC 仲裁优先级 / APL0 / IMOLA / row 0 / sub 0)
  *   - 11..16 : .bss SSYC HD 3 组缓冲槽 (0x295 -> 0x2d9, comp=1 -> 0，仅 HD 4:2:2 使用)
  *   - 17..25 : HD rows 12/13/14 (29.97p / 25p / 23.98p) 与副表
- *   - 26..31 : 4K rows 1/4 (25p / 23.98p) 与副表（在 HD 4:2:2 模式下防误录联动） */
+ *   - 26..31 : 4K rows 1/4 (25p / 23.98p) 与副表（在 HD 4:2:2 模式下防误录联动）
+ *   - 32     : Sequence_Movie RecInfo+0x6EA/0x6EC 容器宽高钳位（宽==3840时写入 1920x1080，匹配 APL0=1 码流） */
 static const zvp_hires_site_t k_hires_sites[ZVP_HIRES_SITE_COUNT] = {
     /* 0. SSYC 0x2d7 4K 缓冲表 comp=1 -> comp=0（保持 7.92MiB 池大小） */
     {
@@ -163,7 +165,24 @@ static const zvp_hires_site_t k_hires_sites[ZVP_HIRES_SITE_COUNT] = {
     /* 29..31. 4K row 4 (23.98p) */
     { 0x03E8A7D5u,  6u, HIRES_PROF_4K_STK, HIRES_PROF_10B422 },
     { 0x03E8A7E8u, 20u, HIRES_W100_BYTES,  HIRES_W150_BYTES  },
-    { 0x03E8F060u,  6u, HIRES_SUB_STK,     HIRES_SUB_10B422  }
+    { 0x03E8F060u,  6u, HIRES_SUB_STK,     HIRES_SUB_10B422  },
+
+    /* 32. Sequence_Movie RecInfo+0x6EA/0x6EC (0x639487D4..FD): 当宽==3840时将 MP4 容器尺寸由 3840x2160 同步为 1920x1080 */
+    {
+        0x039487D4u, 42u,
+        { 0xB9u, 0xF8u, 0x04u, 0x30u, 0xA0u, 0xF8u, 0xEAu, 0x36u,
+          0x07u, 0xF0u, 0x7Au, 0xF9u, 0xB9u, 0xF8u, 0x08u, 0x90u,
+          0xA0u, 0xF8u, 0xECu, 0x96u, 0x07u, 0xF0u, 0x74u, 0xF9u,
+          0x00u, 0x23u, 0x80u, 0xF8u, 0xE8u, 0x36u, 0x07u, 0xF0u,
+          0x6Fu, 0xF9u, 0xB0u, 0xF8u, 0xEAu, 0x86u, 0x07u, 0xF0u,
+          0x6Bu, 0xF9u },
+        { 0xB9u, 0xF8u, 0x04u, 0x30u, 0xB9u, 0xF8u, 0x08u, 0x90u,
+          0xB3u, 0xF5u, 0x70u, 0x6Fu, 0x04u, 0xBFu, 0x40u, 0xF2u,
+          0x80u, 0x73u, 0x40u, 0xF2u, 0x38u, 0x49u, 0xA0u, 0xF8u,
+          0xEAu, 0x36u, 0xA0u, 0xF8u, 0xECu, 0x96u, 0x98u, 0x46u,
+          0x00u, 0x23u, 0x80u, 0xF8u, 0xE8u, 0x36u, 0x00u, 0xBFu,
+          0x00u, 0xBFu }
+    }
 };
 
 /* 200M 档位下位点 7/8/9 (target=194M / peak=200M / CPB=208M) 字节 */
@@ -277,6 +296,66 @@ static uint32_t rd_le32(const uint8_t *p)
          | ((uint32_t)p[3] << 24);
 }
 
+static void wr_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void hires_logf(const zvp_hires_ctx_t *ctx, const char *fmt, ...)
+{
+    if (!ctx || !ctx->ops.log_msg || !fmt) {
+        return;
+    }
+    char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        ctx->ops.log_msg(msg);
+    }
+}
+
+/* libmpr.so :: XavcMovieWriterFilter::SetParam (0x006376D8) 原厂前 8 字节序言 */
+static const uint8_t k_orig_writer_set_param[8] = {
+    0xF8u, 0xB5u, 0x04u, 0x46u, 0x00u, 0xAFu, 0x9Au, 0x48u
+};
+
+#if !defined(ZVP_HOST_TEST) && defined(__arm__)
+extern int zvp_hires_orig_set_param(void *self, const uint8_t *param);
+extern uint32_t zvp_hires_setparam_resume_slot;
+extern uint32_t zvp_hires_setparam_log_slot;
+#else
+static uint32_t zvp_hires_setparam_resume_slot = 0u;
+static uint32_t zvp_hires_setparam_log_slot = 0u;
+static int (*s_host_orig_set_param_cb)(void *self, const uint8_t *param) = NULL;
+static int zvp_hires_orig_set_param(void *self, const uint8_t *param)
+{
+    return s_host_orig_set_param_cb ? s_host_orig_set_param_cb(self, param) : 0;
+}
+void zvp_hires_host_set_orig_cb(int (*cb)(void *self, const uint8_t *param),
+                                uint32_t **out_resume_slot,
+                                uint32_t **out_log_slot)
+{
+    s_host_orig_set_param_cb = cb;
+    if (out_resume_slot) *out_resume_slot = &zvp_hires_setparam_resume_slot;
+    if (out_log_slot) *out_log_slot = &zvp_hires_setparam_log_slot;
+}
+#endif
+
+static zvp_hires_ctx_t *volatile s_active_hires_ctx = NULL;
+
+static void encode_thumb_abs_branch8(uint8_t out[8], uintptr_t target)
+{
+    /* ldr.w pc, [pc, #0]; .word target (0x006376D8 满足 4 字节对齐，无需尾随 NOP) */
+    uint32_t tgt = (uint32_t)target | 1u;
+    out[0] = 0xDFu; out[1] = 0xF8u; out[2] = 0x00u; out[3] = 0xF0u;
+    memcpy(out + 4, &tgt, 4u);
+}
+
 static bool verify_oril_header(const zvp_hires_ctx_t *ctx)
 {
     uint8_t hdr[0xC0];
@@ -369,6 +448,10 @@ void zvp_hires_init(zvp_hires_ctx_t *ctx, const zvp_hires_platform_ops_t *ops)
     snprintf(ctx->status_msg, sizeof(ctx->status_msg), "%s",
              ZVP_TR("未开启 · 保持原厂状态", "Off · Stock", "Tắt · Gốc"));
     ctx->initialized = true;
+    __atomic_store_n(&s_active_hires_ctx, ctx, __ATOMIC_RELEASE);
+    if (ctx->ops.find_module_base && ctx->ops.read_mem && ctx->ops.write_mem) {
+        (void)zvp_hires_ensure_writer_hook(ctx);
+    }
 }
 
 static const uint8_t *hires_row0_rate_want(uint32_t idx, uint8_t tier, const zvp_hires_site_t *s)
@@ -400,9 +483,9 @@ static const uint8_t *hires_want_bytes(const zvp_hires_site_t *s,
         return (idx == 7u || idx == 8u || idx == 9u) ? s->patched : s->stock;
     }
 
-    /* 4.9K -> 1080p 8/10-bit 4:2:2: 仅操作位点 0..10 */
+    /* 4.9K -> 1080p 8/10-bit 4:2:2: 操作核心位点 0..10 与 MP4 容器宽高钳位位点 32 */
     if (!d.is_hd) {
-        if (idx >= ZVP_HIRES_CORE_SITE_COUNT) {
+        if (idx >= ZVP_HIRES_CORE_SITE_COUNT && idx != ZVP_HIRES_MP4_DIM_SITE) {
             return s->stock;
         }
         if (idx == 7u || idx == 8u || idx == 9u) {
@@ -422,7 +505,7 @@ static const uint8_t *hires_want_bytes(const zvp_hires_site_t *s,
 
     /* HD 8/10-bit 4:2:2 (50/100/150/200M): 激活未压缩 UYVY 管线 + SSYC HD .bss + HD rows 12..14 + 4K 同步防错 */
     uint8_t k4_tier = (d.tier == 0u) ? 1u : d.tier; /* 4K 档位最低保持 100M */
-    if (idx <= 5u || hires_site_is_ssyc_hd(idx)) {
+    if (idx <= 5u || idx == ZVP_HIRES_MP4_DIM_SITE || hires_site_is_ssyc_hd(idx)) {
         return s->patched;
     }
     if (idx == 6u || hires_site_is_hd_prof(idx) || hires_site_is_4k_extra_prof(idx)) {
@@ -554,13 +637,178 @@ int zvp_hires_set_mode(zvp_hires_ctx_t *ctx, zvp_hires_mode_t mode)
         }
     }
 
-    ctx->mode = mode;
+    if (zvp_hires_needs_1080p_container(mode) &&
+        !ctx->writer_hook_installed &&
+        ctx->ops.find_module_base && ctx->ops.read_mem && ctx->ops.write_mem) {
+        (void)zvp_hires_ensure_writer_hook(ctx);
+    }
+
+    __atomic_store_n(&ctx->mode, mode, __ATOMIC_RELEASE);
     ctx->last_err = ZVP_HIRES_ERR_NONE;
     ctx->last_err_site = -1;
     ctx->last_written = written;
     ctx->apply_count++;
     hires_format_status(ctx, mode);
     return 0;
+}
+
+bool zvp_hires_needs_1080p_container(zvp_hires_mode_t mode)
+{
+    if (mode == ZVP_HIRES_MODE_OFF) {
+        return false;
+    }
+    hires_mode_desc_t d;
+    if (!hires_describe_mode(mode, &d)) {
+        return false;
+    }
+    /* 4.9K->4K 保持 3840x2160；HD 8b 420 不激活 APL0；其余 4.9K->1080p 与 APL0=1 同步模式均需修正 */
+    return !d.is_4k_out && (!d.is_hd || d.is_422);
+}
+
+bool zvp_hires_rewrite_writer_param_dims(zvp_hires_mode_t mode,
+                                         uint8_t *param_buf,
+                                         size_t param_len,
+                                         bool bypassed)
+{
+    if (bypassed || !param_buf || param_len < ZVP_HIRES_WRITER_PARAM_SIZE) {
+        return false;
+    }
+    if (!zvp_hires_needs_1080p_container(mode)) {
+        return false;
+    }
+    uint32_t w = rd_le32(param_buf + ZVP_HIRES_WRITER_PARAM_W_OFF);
+    uint32_t h = rd_le32(param_buf + ZVP_HIRES_WRITER_PARAM_H_OFF);
+    if (w != 3840u || h != 2160u) {
+        return false;
+    }
+    wr_le32(param_buf + ZVP_HIRES_WRITER_PARAM_W_OFF, 1920u);
+    wr_le32(param_buf + ZVP_HIRES_WRITER_PARAM_H_OFF, 1080u);
+    return true;
+}
+
+#if !defined(ZVP_HOST_TEST)
+__attribute__((visibility("hidden")))
+#endif
+int zvp_hires_hook_set_param(void *self, const uint8_t *param)
+{
+    zvp_hires_ctx_t *ctx = __atomic_load_n(&s_active_hires_ctx, __ATOMIC_ACQUIRE);
+    if (!ctx || !__atomic_load_n(&ctx->writer_hook_installed, __ATOMIC_ACQUIRE)) {
+        return zvp_hires_orig_set_param(self, param);
+    }
+
+    __atomic_fetch_add(&ctx->writer_inflight, 1u, __ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&ctx->writer_hook_hits, 1u, __ATOMIC_RELAXED);
+
+    uint8_t param_copy[ZVP_HIRES_WRITER_PARAM_SIZE];
+    const uint8_t *pass_param = param;
+    zvp_hires_mode_t mode = __atomic_load_n(&ctx->mode, __ATOMIC_ACQUIRE);
+    bool bypassed = ctx->ops.is_bypassed ? ctx->ops.is_bypassed() : false;
+
+    if (param && !bypassed && zvp_hires_needs_1080p_container(mode)) {
+        memcpy(param_copy, param, sizeof(param_copy));
+        if (zvp_hires_rewrite_writer_param_dims(mode, param_copy, sizeof(param_copy), bypassed)) {
+            pass_param = param_copy;
+            __atomic_fetch_add(&ctx->writer_hook_rewrites, 1u, __ATOMIC_RELAXED);
+            hires_logf(ctx, "[hires] MP4/XML 容器尺寸修正: 3840x2160 -> 1920x1080 (mode=%u)",
+                       (unsigned)mode);
+        }
+    }
+
+    int rc = zvp_hires_orig_set_param(self, pass_param);
+    __atomic_fetch_sub(&ctx->writer_inflight, 1u, __ATOMIC_RELEASE);
+    return rc;
+}
+
+int zvp_hires_ensure_writer_hook(zvp_hires_ctx_t *ctx)
+{
+    if (!ctx || !ctx->initialized) {
+        return -EINVAL;
+    }
+    __atomic_store_n(&s_active_hires_ctx, ctx, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&ctx->writer_hook_installed, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (!ctx->ops.find_module_base || !ctx->ops.read_mem || !ctx->ops.write_mem) {
+        return -ENODEV;
+    }
+
+    uintptr_t base = ctx->ops.find_module_base("libmpr.so");
+    if (!base) {
+        return -ENOENT;
+    }
+
+    uintptr_t target = base + (uintptr_t)ZVP_HIRES_LIBMPR_SETPARAM_OFF;
+    uint8_t probe[8] = { 0 };
+    if (ctx->ops.read_mem(target, probe, sizeof(probe)) != 0) {
+        hires_logf(ctx, "[hires] libmpr SetParam 读取失败 (addr=0x%lx)", (unsigned long)target);
+        return -EIO;
+    }
+
+    uint8_t br[8];
+    encode_thumb_abs_branch8(br, (uintptr_t)&zvp_hires_hook_set_param);
+    if (memcmp(probe, br, sizeof(br)) == 0 &&
+        zvp_hires_setparam_resume_slot != 0u &&
+        zvp_hires_setparam_log_slot != 0u) {
+        ctx->libmpr_base = base;
+        __atomic_store_n(&ctx->writer_hook_installed, true, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    if (memcmp(probe, k_orig_writer_set_param, sizeof(k_orig_writer_set_param)) != 0) {
+        hires_logf(ctx, "[hires] libmpr SetParam 序言校验不匹配，跳过容器Hook (%02x%02x%02x%02x)",
+                   probe[0], probe[1], probe[2], probe[3]);
+        return -EFAULT;
+    }
+
+    uint32_t log_ptr = 0u;
+    if (ctx->ops.read_mem(base + (uintptr_t)ZVP_HIRES_LIBMPR_SETPARAM_LOG_OFF,
+                          &log_ptr, sizeof(log_ptr)) != 0 ||
+        log_ptr == 0u) {
+        hires_logf(ctx, "[hires] libmpr SetParam literal 读取失败");
+        return -EFAULT;
+    }
+
+    uint32_t resume_addr = (uint32_t)(target + 8u) | 1u;
+    if (ctx->ops.write_mem((uintptr_t)&zvp_hires_setparam_resume_slot,
+                           &resume_addr, sizeof(resume_addr)) != 0 ||
+        ctx->ops.write_mem((uintptr_t)&zvp_hires_setparam_log_slot,
+                           &log_ptr, sizeof(log_ptr)) != 0) {
+        hires_logf(ctx, "[hires] libmpr SetParam 跳板槽写入失败");
+        return -EIO;
+    }
+
+    if (ctx->ops.write_mem(target, br, sizeof(br)) != 0) {
+        hires_logf(ctx, "[hires] libmpr SetParam 内联分支写入失败");
+        return -EIO;
+    }
+
+    uint8_t verify[8] = { 0 };
+    if (ctx->ops.read_mem(target, verify, sizeof(verify)) != 0 ||
+        memcmp(verify, br, sizeof(br)) != 0) {
+        (void)ctx->ops.write_mem(target, k_orig_writer_set_param, sizeof(k_orig_writer_set_param));
+        hires_logf(ctx, "[hires] libmpr SetParam 内联分支回读校验失败，已回滚");
+        return -EFAULT;
+    }
+
+    ctx->libmpr_base = base;
+    __atomic_store_n(&ctx->writer_hook_installed, true, __ATOMIC_RELEASE);
+    hires_logf(ctx, "[hires] libmpr XavcMovieWriterFilter::SetParam 挂载成功 (base=0x%lx log=0x%x)",
+               (unsigned long)base, (unsigned)log_ptr);
+    return 0;
+}
+
+void zvp_hires_uninstall_writer_hook(zvp_hires_ctx_t *ctx)
+{
+    if (!ctx || !__atomic_load_n(&ctx->writer_hook_installed, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    __atomic_store_n(&ctx->writer_hook_installed, false, __ATOMIC_RELEASE);
+    __sync_synchronize();
+    if (ctx->libmpr_base && ctx->ops.write_mem) {
+        uintptr_t target = ctx->libmpr_base + (uintptr_t)ZVP_HIRES_LIBMPR_SETPARAM_OFF;
+        (void)ctx->ops.write_mem(target, k_orig_writer_set_param, sizeof(k_orig_writer_set_param));
+    }
+    hires_logf(ctx, "[hires] 已卸载 libmpr SetParam 容器分辨率钩子");
 }
 
 int zvp_hires_shutdown(zvp_hires_ctx_t *ctx)
