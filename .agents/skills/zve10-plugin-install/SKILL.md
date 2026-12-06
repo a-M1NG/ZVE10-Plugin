@@ -174,8 +174,10 @@ uv run python tools/probe_zve10_runtime.py --reboot; if ($LASTEXITCODE -eq 0) { 
 ## 4. 故障排查与彻底恢复原厂（卸载）
 
 - **用户想要恢复原厂引导 / 彻底卸载插件**：
-  - **推荐（连同 5GHz Wi-Fi / 拨杆重映射等 Backup 键值一并回滚原厂并清除全部配置）**：
-    1. 在相机菜单 `设置与安全` 连续点击两次 `安全复位`，**或**在 SD 卡根目录新建空文件 `ZVP_UNINSTALL`（无后缀名）并正常开机一次（插件门禁会自动回滚 NVRAM Backup 键值、删除 `/tmp/zvp_prefs.bin`、`/setting/zvc/cal.cfg`、`/setting/zvp/`、`/tmp/zvp_boot_guard`、`/log/libzve10plugin.so` 与日志，并恢复 `dmode=3`、清空 `preload`；随后删掉 SD 卡上的 `ZVP_UNINSTALL`）。
+  - **仅机内恢复默认配置（保留插件注入与 `.so` 本体，不会卸载插件）**：
+    - 在相机菜单 `设置与安全` 连续点击两次 `安全复位`：会立即还原全部运行时开关、5GHz Wi-Fi / 拨杆重映射等 NVRAM Backup 键值并清除偏好配置；**刻意保留 `dmode=3p`、`preload`、`/tmp/zvp_boot_guard` 与 `/log/libzve10plugin.so`**，便于重置异常设置后继续使用插件（若准备改用 USB `--uninstall` 彻底卸载，也可先执行一次机内 `安全复位` 以确保 NVRAM Backup 键值回滚）。
+  - **SD 卡零电脑一键彻底卸载（连同 NVRAM Backup 回滚与 `.so` 删除）**：
+    - 在 SD 卡根目录新建空文件 `ZVP_UNINSTALL`（无后缀名；Windows 若误带 `.txt` 后缀也兼容）并插卡正常开机一次：插件门禁会自动回滚 NVRAM Backup 键值、删除 `/tmp/zvp_prefs.bin`、`/setting/zvc/cal.cfg`、`/setting/zvp/` 配置、`/tmp/zvp_boot_guard`、`/log/libzve10plugin.so` 与运行调试日志，并恢复 `dmode=3`、清空 `preload`；生效后删掉 SD 卡上的 `ZVP_UNINSTALL` 即可（如曾启用过 `--enable-coldboot` 且希望改回出厂暖启动，可再通过 USB 运行一次 `--restore-warmboot`）。
   - **USB 一键彻底卸载（恢复原厂引导并清除私有配置、看门狗与日志）**：
     ```powershell
     uv run python tools/probe_zve10_runtime.py --uninstall
