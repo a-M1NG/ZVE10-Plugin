@@ -10,7 +10,7 @@ Read `SKILL.md` first. This page only adds what it does not say.
 |---|---|
 | Run camtool as `sudo -H uv run ...` | libusb access needed root on macOS in these runs; `-H` was used with it each time. |
 | One short command per run (`cam.py sh -t 20 "<cmd>"`) | A second connection right after the first often loses the camera. Long `sh` commands (about 35 s or more) time out. |
-| After every session the camera falls back to Playback. Unplug USB, replug, and wait until `ioreg -p IOUSB -l \| rg idProduct` shows `3477` (0x0D95), about 30 s | This is normal, not a fault. Running the next command before it re-enumerates fails. |
+| After every session the camera falls back to Playback. Unplug USB, replug, and wait until `ioreg -p IOUSB -l \| rg idProduct` shows `3477` (0x0D95), about 30 s. **Do not switch the camera off and on for this** | This is normal, not a fault, and the camera is still running. Running the next command before it re-enumerates fails. Power-cycle only when a step below asks for it (section 3 and the cold boot after install); each extra off/on is a suspend or reboot that proves nothing and can change the boot state you are trying to read. |
 | Insert the SD card first | The plugin gate needs a card; removing it is also the kill switch. |
 | Do not run two USB commands at once | Same as `AGENTS.md` guardrail 2. |
 
@@ -59,7 +59,7 @@ Use `tools/probe_zve10_runtime.py` for stage, enable and uninstall, as `SKILL.md
 - `probe_zve10_runtime.py --check` step 1/3 passed (`ZVP_CAM_OK`). The later long `sh` steps of `--check` and of `--preload-status` timed out or dropped the camera to Playback. That run used the Astra camtool `7e459aa` and a probe from before the longer timeouts in `9fc4cda`. Those newer timeouts were **not** tried on this Mac.
 - With the public camtool `8b5db24`, `info` worked on macOS, but a second `sh` right after it lost the camera.
 - After a timeout, the probe killed `uv` but its Python child kept running as root for about a minute. Check with `ps aux | rg cam.py` and wait for it to exit before the next USB command, or the next run fails for no visible reason.
-- What to do: replug, wait for `3477` (section 1), run **one** command, replug again. If a long step keeps timing out, stop and report it instead of working around it.
+- What to do: replug the USB cable (not the camera's power), wait for `3477` (section 1), run **one** command, replug again. If a long step keeps timing out, stop and report it instead of working around it.
 
 On this unit the plugin file and `warm.mode=0` were put in place with short manual commands because of those timeouts, with the owner's explicit approval. That path skips the tool's anchor check, SHA-256 rollback, backup, `/tmp/jiritsu` cleanup and `zvp_boot_guard` reset, so it is not documented here and not recommended. Whether the current `main` probe commands run to completion on a Mac is **not verified**.
 
