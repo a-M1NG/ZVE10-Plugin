@@ -147,19 +147,21 @@ typedef struct zvp_infra_input_event {
 #define ZVP_BKID_KEY_C3_STILL        0x010713C6u
 #define ZVP_BKID_KEY_C3_MOVIE        0x0107199Eu
 
-/* Sony CautionConfig / viewUnified2 自定义键 Backup 值（FuncID，实证确认） */
-#define ZVP_CUST_FID_SHOOT_MODE      0x00u /* 曝光模式 P/A/S/M (Still & Movie，仅 AEL 通道支持) */
-#define ZVP_CUST_FID_WB              0x10u /* 白平衡 (Still & Movie) */
-#define ZVP_CUST_FID_AEL_TOGGLE_M    0x19u /* Movie AE 锁定切换 */
-#define ZVP_CUST_FID_AEL_TOGGLE_S    0x1Bu /* Still AE 锁定切换 */
-#define ZVP_CUST_FID_AFMF_TOGGLE     0x22u /* AF/MF 切换 (Still & Movie TriggerTable 共用 0x22) */
-#define ZVP_CUST_FID_FOCUS_MAG_M     0x2Cu /* Movie 对焦放大 */
-#define ZVP_CUST_FID_FOCUS_MAG_S     0x2Eu /* Still 对焦放大 */
-#define ZVP_CUST_FID_NOT_SET         0x51u /* 未设定 */
-#define ZVP_CUST_FID_PEAKING_M       0x67u /* Movie 峰值 */
-#define ZVP_CUST_FID_ZEBRA_M         0x68u /* Movie 斑马纹 */
-#define ZVP_CUST_FID_PEAKING_S       0x69u /* Still 峰值 */
-#define ZVP_CUST_FID_ZEBRA_S         0x6Au /* Still 斑马纹 */
+/* Sony viewUnified2 Backup 存储层自定义键 FuncID（FW 2.02/2.03 通用；勿填 CautionConfig UI 枚举值）
+ * 实证来源：viewUnified2.so (0x42c6d4 getFuncEvent -> t_c4 0xd55e0c / t_ael 0xd56738 与
+ * CmnViewProcessDataElementCustom* get/set 转换表；Still/Movie 与 AEL/C4 在 Backup 层统一) */
+#define ZVP_CUST_FID_SHOOT_MODE      0x1Fu /* 拍摄/曝光模式 Shootingmode (t_c4=0x150a0042 / t_ael=0x150a0b12，仍保留仅 AEL 分配) */
+#define ZVP_CUST_FID_WB              0x0Bu /* 白平衡 WhiteBalance (C4 ui=0x11 / AEL ui=0x10 -> bk=0x0B) */
+#define ZVP_CUST_FID_AEL_TOGGLE_M    0x13u /* Movie AE 锁定切换 AELToggle (ui=0x19 -> bk=0x13) */
+#define ZVP_CUST_FID_AEL_TOGGLE_S    0x13u /* Still AE 锁定切换 AELToggle (ui=0x1B -> bk=0x13) */
+#define ZVP_CUST_FID_AFMF_TOGGLE     0x18u /* AF/MF 切换 AFMFToggle (Still ui=0x24 / Movie ui=0x22 -> bk=0x18) */
+#define ZVP_CUST_FID_FOCUS_MAG_M     0x1Du /* Movie 对焦放大 FocusMagnifier (ui=0x2C -> bk=0x1D) */
+#define ZVP_CUST_FID_FOCUS_MAG_S     0x1Du /* Still 对焦放大 FocusMagnifier (ui=0x2E -> bk=0x1D) */
+#define ZVP_CUST_FID_NOT_SET         0x00u /* 未设定 NotSet (C4/AEL Still/Movie 统一 bk=0x00) */
+#define ZVP_CUST_FID_PEAKING_M       0xA9u /* Movie 峰值开关 PeakingDisplaySel (ui=0x67 -> bk=0xA9) */
+#define ZVP_CUST_FID_ZEBRA_M         0xA8u /* Movie 斑马纹开关 ZebraDisplaySel (ui=0x68 -> bk=0xA8) */
+#define ZVP_CUST_FID_PEAKING_S       0xA9u /* Still 峰值开关 PeakingDisplaySel (ui=0x69 -> bk=0xA9) */
+#define ZVP_CUST_FID_ZEBRA_S         0xA8u /* Still 斑马纹开关 ZebraDisplaySel (ui=0x6A -> bk=0xA8) */
 
 /* ZV-E10 控制拨轮 / 机顶波轮事件码（正向与 180° 翻转态） */
 #define ZVP_KEY_DIAL_TOP             0x15070030u /* hw 0x10000013 */

@@ -3385,19 +3385,24 @@ static void test_zoom_lever_remap(void)
     /* 验证虚拟槽冲突消解：EXP_MODE 必占 AEL(0x15010120)，另一端自动分配 C4(0x150103A0) */
     zvp_zoom_slot_plan_t plan;
     zvp_zoom_build_slot_plan(ZVP_ZOOM_FUNC_ZEBRA, ZVP_ZOOM_FUNC_EXP_MODE, &plan);
-    assert(plan.use_ael_slot && plan.ael_still_fid == ZVP_CUST_FID_SHOOT_MODE && plan.ael_movie_fid == ZVP_CUST_FID_SHOOT_MODE);
-    assert(plan.use_c4_slot && plan.c4_still_fid == ZVP_CUST_FID_ZEBRA_S && plan.c4_movie_fid == ZVP_CUST_FID_ZEBRA_M);
+    assert(plan.use_ael_slot && plan.ael_still_fid == 0x1Fu && plan.ael_movie_fid == 0x1Fu);
+    assert(plan.use_c4_slot && plan.c4_still_fid == 0xA8u && plan.c4_movie_fid == 0xA8u);
     assert(plan.w_keycode == ZVP_KEY_CUSTOM4 && plan.t_keycode == ZVP_KEY_AEL);
 
-    /* 验证 EXP_FOCUS + PEAKING 并存：EXP_FOCUS 优先 AEL (0x2E/0x2C)，PEAKING 走 C4 (0x69/0x67) */
+    /* 验证 EXP_FOCUS + PEAKING 并存：EXP_FOCUS 优先 AEL (0x1D)，PEAKING 走 C4 (0xA9) */
     zvp_zoom_build_slot_plan(ZVP_ZOOM_FUNC_EXP_FOCUS, ZVP_ZOOM_FUNC_PEAKING, &plan);
-    assert(plan.use_ael_slot && plan.ael_still_fid == ZVP_CUST_FID_FOCUS_MAG_S && plan.ael_movie_fid == ZVP_CUST_FID_FOCUS_MAG_M);
-    assert(plan.use_c4_slot && plan.c4_still_fid == ZVP_CUST_FID_PEAKING_S && plan.c4_movie_fid == ZVP_CUST_FID_PEAKING_M);
+    assert(plan.use_ael_slot && plan.ael_still_fid == 0x1Du && plan.ael_movie_fid == 0x1Du);
+    assert(plan.use_c4_slot && plan.c4_still_fid == 0xA9u && plan.c4_movie_fid == 0xA9u);
     assert(plan.w_keycode == ZVP_KEY_AEL && plan.t_keycode == ZVP_KEY_CUSTOM4);
 
-    /* 验证两端相同时共享单槽、以及 V5 枚举迁移 */
+    /* 验证两端相同时共享单槽（WB=0x0B / AEL=0x13 / AFMF=0x18 / NOT_SET=0x00）、以及 V5 枚举迁移 */
     zvp_zoom_build_slot_plan(ZVP_ZOOM_FUNC_WB, ZVP_ZOOM_FUNC_WB, &plan);
     assert(!plan.use_ael_slot && plan.use_c4_slot && plan.w_keycode == ZVP_KEY_CUSTOM4 && plan.t_keycode == ZVP_KEY_CUSTOM4);
+    assert(plan.c4_still_fid == 0x0Bu && plan.c4_movie_fid == 0x0Bu);
+    zvp_zoom_build_slot_plan(ZVP_ZOOM_FUNC_AEL, ZVP_ZOOM_FUNC_AF_MF, &plan);
+    assert(plan.c4_still_fid == 0x13u && plan.c4_movie_fid == 0x13u);
+    assert(plan.ael_still_fid == 0x18u && plan.ael_movie_fid == 0x18u);
+    assert(ZVP_CUST_FID_NOT_SET == 0x00u);
     assert(zvp_zoom_migrate_v5_func(2u) == ZVP_ZOOM_FUNC_STOCK);   /* 原 V5 ISO 已删除 */
     assert(zvp_zoom_migrate_v5_func(6u) == ZVP_ZOOM_FUNC_STOCK);   /* 原 V5 EXP_COMP 已删除 */
     assert(zvp_zoom_migrate_v5_func(7u) == ZVP_ZOOM_FUNC_STOCK);   /* 原 V5 DRIVE 已删除 */
