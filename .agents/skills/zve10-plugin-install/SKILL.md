@@ -18,6 +18,10 @@ description: >-
 在向相机执行任何命令前，请先向用户确认以下 3 项条件（缺一则先引导用户准备）：
 
 1. **机型与固件确认**：仅支持第一代 **Sony ZV-E10 (`ILCE-ZV-E10`)**，当前已验证固件为 **2.02（`/version.txt` = `30110_05.2025031501`）** 与 **2.03（`/version.txt` = `30110_06.2026060501`）**。若用户是 ZV-E10 II 或其他型号，**立即拒绝安装**。
+   - **旧固件（2.00 / 1.x）必须先官方升级到最新版再安装**：若 `--check` 的固件字节校验不通过（`libNetService.so@416440` 或 `CautionConfig.so@14121188` 与期望不符），且 `/version.txt` 显示 2.02 之前的构建（例如一代出厂固件 `30110_03.2021111101`，2021-11-11 构建），说明固件过旧，**禁止继续安装**，先引导用户完成官方升级：
+     1. 到 Sony 官网下载最新升级器（如 `Update_ZVE10V203.exe`）；升级前**取出 SD 卡**、电量充足、使用原装数据线，全程勿拔线；
+     2. 升级器要求相机以「大容量存储」模式可见：Windows 下需把 `054C:0D95` 的驱动从 `libusbK` 临时换回系统自带 `USBSTOR`（Zadig 无法安装 USBSTOR，需走设备管理器：更新驱动程序 → 浏览我的电脑 → 让我从计算机的可用驱动程序列表中选取 → 「USB 大容量存储设备」）；
+     3. 升级完成后用 Zadig 给 `054C:0D95` 重新安装 `libusbK`（首次 `--check` 切入服务模式后再给 `054C:0336` 装），重跑 `--check` 确认字节锚点通过后方可继续。
 2. **相机连接与 Windows 驱动状态**：
    - 相机已插入 SD 卡并开机；
    - 相机菜单：`设置 (Setup) -> USB 连接模式 -> 大容量存储 (Mass Storage)`；
@@ -28,6 +32,10 @@ description: >-
    - 必须已安装 [`uv`](https://docs.astral.sh/uv/)；
    - 若需要从源码编译 `.so`，还需具备 WSL2 / Linux 环境下的 `cmake` 与 `arm-linux-gnueabi-gcc` / `arm-linux-gnueabi-g++`；
    - **内置调试与推机工具 `third_party/camtool` 与认证层 `third_party/pmca`**：分别作为 Git Submodule 挂载了 [`Sony-ZVE-10-Camtool`](https://github.com/nolan2628/Sony-ZVE-10-Camtool) 与 [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE)。若对应目录为空，先在仓库根目录执行 `git submodule update --init --recursive` 拉取。`tools/probe_zve10_runtime.py` 会自动注入这两个子模块路径（也可用 `--cam-py` / `ZVP_CAM_PY` / `PMCA_ROOT` 覆盖）。
+   - **Windows 宿主环境常见坑（实机验证）**：
+     - `uv` 拉取依赖报 `invalid peer certificate: UnknownIssuer` 时，先在当前会话执行 `$env:UV_SYSTEM_CERTS="1"`；
+     - PowerShell 输出中文/UTF-8 乱码时，先执行 `[Console]::OutputEncoding=[Text.Encoding]::UTF8`；
+     - 直调 `cam.py` 时须设置 `$env:PMCA_ROOT=<仓库>/third_party/pmca`，并用 `uv run --with pyusb --with libusb-package --with pycryptodomex python third_party/camtool/cam.py ...` 运行；`cam.py sh "<脚本>; echo __CAM_DONE__"` 的脚本末尾必须带 `__CAM_DONE__` 哨兵，否则 25s 超时。
 
 ---
 
@@ -191,6 +199,7 @@ uv run python tools/probe_zve10_runtime.py --reboot; if ($LASTEXITCODE -eq 0) { 
 - **冷启与暖启动（WARMBOOT / WBI）判据**：
   - 使用 `--preload-status` 或 `cam.py sh` 检查 `/proc/ssboot/state` 与 `dmesg | grep -i warmboot`：
   - 若 `ssboot_state=snapshot`、`dmesg` 出现 `WARMBOOT` 或多次开关机后 `IM_PID` 恒定不变且 `LD_PRELOAD=NONE`，说明机身仍在恢复 WBI 内存快照，未执行 `bootin.elf` / `preload`。需执行 `--enable-coldboot`（或 `echo 1 > /sys/power/image_drop` 后拔电池冷启一次）使 `ssboot_state=idle`；
+  - **注意（实机验证）**：即使 `kemco.txt` 已成功改为 `warm.mode=0`，`--reboot` 的软重启（`sync; reboot`）仍可能恢复此前保存的 WBI 快照（表现为重启后 `ssboot_state=snapshot`、`/proc/cmdline` 仍含 `warm.mode=2`、`LD_PRELOAD=NONE`）。此时执行 `echo 1 > /sys/power/image_drop; sync; reboot`（或直接关机再开机）即可触发真冷启动；成功后 `--preload-status` 显示 `ssboot_state=idle`、`cmdline` 含 `warm.mode=0`。
   - 正常冷启加载成功后，`/proc/<IM_PID>/maps` 应可见 `/log/libzve10plugin.so` 映射段，`/log/zve10plugin.log` 出现新增运行日志。
 - **配置 `dmode=3p` / `preload` 重启后被清空**：
   - 检查日志是否出现 `开机看门狗自熔断触发: ... 已自动还原mode3并清空preload`。当连续 2 次启动未能健康驻留时，插件看门狗会自动清除 `dmode`/`preload` 防止死循环；排查并解决异常后，需**先执行 `--reset-boot-guard` 清零计数器，再重新执行 `--enable-preload`**。
@@ -199,6 +208,9 @@ uv run python tools/probe_zve10_runtime.py --reboot; if ($LASTEXITCODE -eq 0) { 
   - **绝对禁止**手动或由 AI 将 `/log/libzve10plugin.so` 或其他 `.so` 写入 `/etc/ld.so.preload`：该文件会无差别注入全系统所有进程且**不受 `zvp_boot_guard` 自熔断保护**，一旦插件异常或 ABI 不匹配将导致系统关键进程崩溃甚至无法通过 USB 恢复。
 - **日志显示 `NO_LOG`**：
   - 使用 `--preload-status` 检查是否仍为 `warm.mode=2` / `ssboot_state=snapshot`（需运行 `--enable-coldboot` 或 `image_drop` 拔电池冷启），或是否缺少 `/log/libzve10plugin.so`、`dmode` 非 `3p`、触发了看门狗自熔断 (`trip_count > 0`)。
+- **2.03 固件禁用了 `0xff01` 读通道（正常现象，勿当故障）**：
+  - 现象：`--check` 中「读不到 `/version.txt`」「`Jiritsu=0x10000006`」「`MOUNT 返回 0x00000000`」均属正常（MOUNT 返回 0 是成功码）；健康检查已改为挂载探测，不影响安装；
+  - 影响：`cam.py backup` / `verify` 依赖 `0xff01` 直读 `/dev` 分区，在 2.03 上不可用（`resp=128`）；此时的安全网为升级前旧固件的全量分区备份、`--enable-coldboot` 的 `kemco.txt` 自动备份（`backups/kemco/`），以及索尼官方升级器可随时重刷原厂固件。
 - **日志显示 `卡控门禁拦截启动`**：
   - `DISABLED_NO_CARD`：请插入 SD 卡后再开机；
   - `DISABLED_KILL_FILE`：SD 卡根目录或 `/tmp/` 存在 `ZVP_OFF` 文件，删除后重启即可恢复。
