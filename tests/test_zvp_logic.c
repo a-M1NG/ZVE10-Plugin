@@ -4198,6 +4198,77 @@ static void test_lut_favorites_and_v3_migration(void)
     assert(!zvp_lut_is_favorite(&ctx, 5u));
 }
 
+static void test_lut_negative_contrast_curve(void)
+{
+    zvp_lut_slot_packet_t base;
+    zvp_lut_fill_stock_packet(&base);
+
+    /* 1. 默认 / 零点恒等性 */
+    {
+        zvp_lut_adjust_t zero_adj = { .strength10 = 10u };
+        zvp_lut_slot_packet_t out;
+        zvp_lut_apply_adjust_to_packet(&base, zero_adj, &out);
+        for (uint32_t i = 0u; i < 96u; i++) {
+            assert(out.ec_sub0_y96[i] == base.ec_sub0_y96[i]);
+            assert(out.ec_sub1_y96[i] == base.ec_sub1_y96[i]);
+        }
+    }
+
+    /* 2. 暗部与高光端区保护 + 中调降反差效果（原厂 sub1 曲线） */
+    zvp_lut_slot_packet_t neg9_pkt, neg5_pkt, pos9_pkt;
+    zvp_lut_adjust_t a_neg9 = { .contrast = -9, .strength10 = 10u };
+    zvp_lut_adjust_t a_neg5 = { .contrast = -5, .strength10 = 10u };
+    zvp_lut_adjust_t a_pos9 = { .contrast =  9, .strength10 = 10u };
+    zvp_lut_apply_adjust_to_packet(&base, a_neg9, &neg9_pkt);
+    zvp_lut_apply_adjust_to_packet(&base, a_neg5, &neg5_pkt);
+    zvp_lut_apply_adjust_to_packet(&base, a_pos9, &pos9_pkt);
+
+    assert(neg9_pkt.ec_sub1_y96[0] >= base.ec_sub1_y96[0] && neg9_pkt.ec_sub1_y96[0] < 1050u);
+    assert(neg9_pkt.ec_sub1_y96[2] < 3500u);
+    assert(neg9_pkt.ec_sub1_y96[75] > 63500u);
+
+    uint32_t span_neg9 = neg9_pkt.ec_sub1_y96[60] - neg9_pkt.ec_sub1_y96[20];
+    uint32_t span_neg5 = neg5_pkt.ec_sub1_y96[60] - neg5_pkt.ec_sub1_y96[20];
+    uint32_t span_base = base.ec_sub1_y96[60] - base.ec_sub1_y96[20];
+    uint32_t span_pos9 = pos9_pkt.ec_sub1_y96[60] - pos9_pkt.ec_sub1_y96[20];
+    assert(span_neg9 < span_neg5 && span_neg5 < span_base && span_base < span_pos9);
+    assert(neg9_pkt.ec_sub1_y96[20] > base.ec_sub1_y96[20]);
+    assert(neg9_pkt.ec_sub1_y96[60] < base.ec_sub1_y96[60]);
+
+    /* 3. 正对比度保持不变 */
+    assert(pos9_pkt.ec_sub1_y96[20] < base.ec_sub1_y96[20]);
+    assert(pos9_pkt.ec_sub1_y96[60] > base.ec_sub1_y96[60]);
+
+    /* 4. 全档位单调性与极端多参数组合无硬削平平台 */
+    for (int c = -9; c <= 9; c++) {
+        zvp_lut_adjust_t adj = { .contrast = (int8_t)c, .strength10 = 10u };
+        zvp_lut_slot_packet_t pkt;
+        zvp_lut_apply_adjust_to_packet(&base, adj, &pkt);
+        for (uint32_t i = 0u; i < 96u; i++) {
+            assert(pkt.ec_sub0_y96[i] <= 65500u && pkt.ec_sub1_y96[i] <= 65500u);
+            if (i > 0u) {
+                assert(pkt.ec_sub0_y96[i] >= pkt.ec_sub0_y96[i - 1u]);
+                assert(pkt.ec_sub1_y96[i] >= pkt.ec_sub1_y96[i - 1u]);
+            }
+        }
+    }
+
+    {
+        zvp_lut_slot_packet_t lin_pkt, ext_out;
+        zvp_lut_fill_stock_packet(&lin_pkt);
+        for (uint32_t i = 0u; i < 96u; i++) {
+            lin_pkt.ec_sub1_y96[i] = (i * 65500u) / 95u;
+        }
+        zvp_lut_adjust_t ext_adj = { .contrast = -9, .highlights = -9, .shadows = 9, .strength10 = 10u };
+        zvp_lut_apply_adjust_to_packet(&lin_pkt, ext_adj, &ext_out);
+        assert(ext_out.ec_sub1_y96[0] == 0u);
+        assert(ext_out.ec_sub1_y96[95] == 65500u);
+        for (uint32_t i = 1u; i < 96u; i++) {
+            assert(ext_out.ec_sub1_y96[i] > ext_out.ec_sub1_y96[i - 1u]);
+        }
+    }
+}
+
 int main(void)
 {
     test_gate_logic();
@@ -4217,6 +4288,7 @@ int main(void)
     test_lut_grain_soft_and_v2_migration();
     test_lut_favorites_and_v3_migration();
     test_lut_dyn_chroma_compensation();
+    test_lut_negative_contrast_curve();
     test_menu_touch_logic();
     test_color_cal_logic();
     test_color_cal_source_templates();

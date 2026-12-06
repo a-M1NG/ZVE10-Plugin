@@ -755,9 +755,14 @@ static void apply_tone_curve_adj(uint32_t y96[96], zvp_lut_adjust_t adj)
     for (uint32_t i = 0u; i < 96u; i++) {
         double u = clamp_d((double)y96[i] / 65500.0, 0.0, 1.0);
         double v = u;
-        if (adj.contrast != 0) {
+        if (adj.contrast > 0) {
             double s_curve = v * v * (3.0 - 2.0 * v);
             v = clamp_d(v + (s_curve - v) * c_w * 1.4, 0.0, 1.0);
+        } else if (adj.contrast < 0) {
+            /* 负对比度叠加端区保护包络 4v(1-v)：黑/白位斜率锚定 1.0 防暗部起雾，中灰(0.5)斜率与正向连续对称 */
+            double s_curve = v * v * (3.0 - 2.0 * v);
+            double toe_shoulder_env = 4.0 * v * (1.0 - v);
+            v = clamp_d(v + (s_curve - v) * toe_shoulder_env * c_w * 1.4, 0.0, 1.0);
         }
         if (adj.highlights != 0) {
             v = clamp_d(v + (u * u) * (1.0 - u) * h_w, 0.0, 1.0);
