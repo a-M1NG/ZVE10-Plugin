@@ -1333,8 +1333,19 @@ def pack_lut_word(dy: int, dcb: int, dcr: int) -> int:
     return ((dy_c & 0x7F) << 16) | ((dcb_c & 0x7F) << 8) | (dcr_c & 0x7F)
 
 
+def _is_monochrome_mat3x3(photo_mat: list[int]) -> bool:
+    """判断 Q10 3x3 矩阵三行通道权重是否近似重合（黑白/单色风格）。"""
+    max_row_diff = max(
+        max(abs(photo_mat[c] - photo_mat[3 + c]), abs(photo_mat[c] - photo_mat[6 + c]), abs(photo_mat[3 + c] - photo_mat[6 + c]))
+        for c in range(3)
+    )
+    return max_row_diff <= 48
+
+
 def blend_live_matrix(photo_mat: list[int], strength: float = 0.85) -> list[int]:
-    """为 LiveView 生成温和低噪点的联动矩阵（保留主体色彩但减弱高饱和边角振荡）。"""
+    """为 LiveView 生成温和低噪点的联动矩阵（黑白/单色直接复用拍照矩阵以免取景残留彩色）。"""
+    if _is_monochrome_mat3x3(photo_mat):
+        return list(photo_mat)
     ident = [1024, 0, 0, 0, 1024, 0, 0, 0, 1024]
     return [int(round(idv + (pv - idv) * strength)) for idv, pv in zip(ident, photo_mat)]
 
@@ -1479,7 +1490,7 @@ def train_look(
                 grid_deltas.append([dy, dcb, dcr])
                 hw_words[perm[idx]] = pack_lut_word(dy, dcb, dcr)
 
-    live_coef = blend_live_coef(photo_coef, model.stock_coef8, 0.95)
+    live_coef = list(photo_coef) if _is_monochrome_mat3x3(photo_mat) else blend_live_coef(photo_coef, model.stock_coef8, 0.95)
     for i in range(4):
         live_coef[i] = max(-max_cross_val, min(max_cross_val, int(live_coef[i])))
 

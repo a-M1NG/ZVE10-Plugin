@@ -351,8 +351,13 @@ static void decode_slot_packet(const uint8_t *e, uint32_t slot, zvp_lut_slot_pac
     memcpy(pkt->ec_sub0_exps, e + 2580, 9u);
     memcpy(pkt->ec_sub1_exps, e + 2589, 9u);
     fill_default_dyn_chroma_params(pkt);
-    if ((pkt->ch_mask & ZVP_COLOR_CH_COEF8) != 0u &&
-        !zvp_lut_look_is_monochrome((const char *)e, pkt->photo_matrix)) {
+    bool is_mono = zvp_lut_look_is_monochrome((const char *)e, pkt->photo_matrix);
+    if (is_mono) {
+        /* 黑白/单色风格下实时取景与拍照共享同一矩阵与色度系数，防止混入单位矩阵导致取景画面残留彩色 */
+        memcpy(pkt->live_matrix, pkt->photo_matrix, sizeof(pkt->live_matrix));
+        memcpy(pkt->live_coef, pkt->photo_coef, sizeof(pkt->live_coef));
+    }
+    if ((pkt->ch_mask & ZVP_COLOR_CH_COEF8) != 0u && !is_mono) {
         pkt->flags |= ZVP_COLOR_FLAG_DYN_CHROMA;
     } else {
         pkt->flags &= ~ZVP_COLOR_FLAG_DYN_CHROMA;

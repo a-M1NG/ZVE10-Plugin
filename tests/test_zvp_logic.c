@@ -3328,6 +3328,8 @@ static void test_lut_dyn_chroma_compensation(void)
         assert(zvp_lut_get_base_slot_packet(&ctx, s, &pkt));
         if (zvp_lut_look_is_monochrome(ctx.look_ids[s], pkt.photo_matrix)) {
             assert((pkt.flags & ZVP_COLOR_FLAG_DYN_CHROMA) == 0u);
+            assert(memcmp(pkt.live_matrix, pkt.photo_matrix, sizeof(pkt.live_matrix)) == 0);
+            assert(memcmp(pkt.live_coef, pkt.photo_coef, sizeof(pkt.live_coef)) == 0);
             if (mono_sel == 0u) mono_sel = s;
         } else {
             assert((pkt.flags & ZVP_COLOR_FLAG_DYN_CHROMA) != 0u);
@@ -3348,6 +3350,8 @@ static void test_lut_dyn_chroma_compensation(void)
     assert(ops.phys_read(ZVP_COLOR_SHM_PA, &shm, sizeof(shm)) == 0);
     bank = &shm.banks[shm.active_bank & 1u];
     assert((bank->flags & ZVP_COLOR_FLAG_DYN_CHROMA) == 0u);
+    assert(memcmp(bank->live_mat3x3, bank->photo_mat3x3, sizeof(bank->live_mat3x3)) == 0);
+    assert(memcmp(bank->live_coef8, bank->photo_coef8, sizeof(bank->live_coef8)) == 0);
 }
 
 static void test_zoom_lever_remap(void)
