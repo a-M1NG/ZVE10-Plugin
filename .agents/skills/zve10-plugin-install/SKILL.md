@@ -200,6 +200,7 @@ uv run python tools/probe_zve10_runtime.py --reboot; if ($LASTEXITCODE -eq 0) { 
   - 使用 `--preload-status` 或 `cam.py sh` 检查 `/proc/ssboot/state` 与 `dmesg | grep -i warmboot`：
   - 若 `ssboot_state=snapshot`、`dmesg` 出现 `WARMBOOT` 或多次开关机后 `IM_PID` 恒定不变且 `LD_PRELOAD=NONE`，说明机身仍在恢复 WBI 内存快照，未执行 `bootin.elf` / `preload`。需执行 `--enable-coldboot`（或 `echo 1 > /sys/power/image_drop` 后拔电池冷启一次）使 `ssboot_state=idle`；
   - **注意（实机验证）**：即使 `kemco.txt` 已成功改为 `warm.mode=0`，`--reboot` 的软重启（`sync; reboot`）仍可能恢复此前保存的 WBI 快照（表现为重启后 `ssboot_state=snapshot`、`/proc/cmdline` 仍含 `warm.mode=2`、`LD_PRELOAD=NONE`）。此时执行 `echo 1 > /sys/power/image_drop; sync; reboot`（或直接关机再开机）即可触发真冷启动；成功后 `--preload-status` 显示 `ssboot_state=idle`、`cmdline` 含 `warm.mode=0`。
+  - 2.03 单台设备实测（macOS 操作规则、`image_drop` 需先用电源开关正常关机再拔电池 10 秒；在该机上电源开关关机只是 suspend，需拔电池才是真冷启动；未验证项）见 [`docs/fw203-snapshot-exit-macos-notes.md`](../../../docs/fw203-snapshot-exit-macos-notes.md)；
   - 正常冷启加载成功后，`/proc/<IM_PID>/maps` 应可见 `/log/libzve10plugin.so` 映射段，`/log/zve10plugin.log` 出现新增运行日志。
 - **配置 `dmode=3p` / `preload` 重启后被清空**：
   - 检查日志是否出现 `开机看门狗自熔断触发: ... 已自动还原mode3并清空preload`。当连续 2 次启动未能健康驻留时，插件看门狗会自动清除 `dmode`/`preload` 防止死循环；排查并解决异常后，需**先执行 `--reset-boot-guard` 清零计数器，再重新执行 `--enable-preload`**。
