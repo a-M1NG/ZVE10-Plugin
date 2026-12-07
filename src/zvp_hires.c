@@ -681,8 +681,11 @@ bool zvp_hires_rewrite_writer_param_dims(zvp_hires_mode_t mode,
     if (w != 3840u || h != 2160u) {
         return false;
     }
+    /* 同步将 4K recMode (如 49=100M / 51=60M) 修正为 52 (P50MBPS -> qual=14)，
+     * 避免停录注册 AVF_INFO 数据库时 FindProfileDataIndex(def=12, qual=12/10) 失败触发 0x1017 崩溃 */
     wr_le32(param_buf + ZVP_HIRES_WRITER_PARAM_W_OFF, 1920u);
     wr_le32(param_buf + ZVP_HIRES_WRITER_PARAM_H_OFF, 1080u);
+    wr_le32(param_buf + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF, ZVP_HIRES_WRITER_RECMODE_HD_50M);
     return true;
 }
 
@@ -705,12 +708,13 @@ int zvp_hires_hook_set_param(void *self, const uint8_t *param)
     bool bypassed = ctx->ops.is_bypassed ? ctx->ops.is_bypassed() : false;
 
     if (param && !bypassed && zvp_hires_needs_1080p_container(mode)) {
+        uint32_t orig_rec_mode = rd_le32(param + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF);
         memcpy(param_copy, param, sizeof(param_copy));
         if (zvp_hires_rewrite_writer_param_dims(mode, param_copy, sizeof(param_copy), bypassed)) {
             pass_param = param_copy;
             __atomic_fetch_add(&ctx->writer_hook_rewrites, 1u, __ATOMIC_RELAXED);
-            hires_logf(ctx, "[hires] MP4/XML 容器尺寸修正: 3840x2160 -> 1920x1080 (mode=%u)",
-                       (unsigned)mode);
+            hires_logf(ctx, "[hires] MP4/XML 容器参数修正: 3840x2160 (recMode=%u) -> 1920x1080 (recMode=%u, mode=%u)",
+                       (unsigned)orig_rec_mode, (unsigned)ZVP_HIRES_WRITER_RECMODE_HD_50M, (unsigned)mode);
         }
     }
 

@@ -64,12 +64,14 @@ extern "C" {
 #define ZVP_HIRES_MP4_DIM_SITE    32u
 #define ZVP_HIRES_MAX_SITE_BYTES  42u
 
-/* libmpr.so :: XavcMovieWriterFilter::SetParam(self, param) 容器/XML 分辨率同步钩子 */
+/* libmpr.so :: XavcMovieWriterFilter::SetParam(self, param) 容器/XML 参数同步钩子 */
 #define ZVP_HIRES_LIBMPR_SETPARAM_OFF     0x006376D8u
 #define ZVP_HIRES_LIBMPR_SETPARAM_LOG_OFF 0x00637948u
 #define ZVP_HIRES_WRITER_PARAM_SIZE       92u
+#define ZVP_HIRES_WRITER_PARAM_RECMODE_OFF 0x00u
 #define ZVP_HIRES_WRITER_PARAM_W_OFF      0x10u
 #define ZVP_HIRES_WRITER_PARAM_H_OFF      0x14u
+#define ZVP_HIRES_WRITER_RECMODE_HD_50M   52u /* P50MBPS -> AviSeqRec qual=14，匹配 def=12 (1080p) 的 AviSetDef 槽位 */
 
 typedef enum {
     ZVP_HIRES_MODE_OFF = 0,
@@ -165,8 +167,8 @@ int zvp_hires_shutdown(zvp_hires_ctx_t *ctx);
 bool zvp_hires_needs_1080p_container(zvp_hires_mode_t mode);
 
 /**
- * @brief 按当前模式原地修正 XavcMovieWriterFilter::SetParam 参数副本中的宽高字段。
- * @return true 表示已将 3840x2160 改写为 1920x1080；false 表示保持原样。
+ * @brief 按当前模式原地修正 XavcMovieWriterFilter::SetParam 参数副本中的容器尺寸与档位枚举。
+ * @return true 表示已将 3840x2160 及对应 4K recMode 同步为 1920x1080 / HD 50M (52)；false 表示保持原样。
  */
 bool zvp_hires_rewrite_writer_param_dims(zvp_hires_mode_t mode,
                                          uint8_t *param_buf,

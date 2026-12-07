@@ -3748,6 +3748,7 @@ typedef struct mock_libmpr_mem {
     uint32_t *resume_slot;
     uint32_t *log_slot;
     bool      bypassed;
+    uint32_t  seen_rec_mode;
     uint32_t  seen_w;
     uint32_t  seen_h;
     void     *seen_self;
@@ -3812,9 +3813,11 @@ static int mock_mpr_orig_set_param(void *self, const uint8_t *param)
     g_mock_mpr.call_cnt++;
     g_mock_mpr.seen_self = self;
     if (param) {
-        uint32_t w = 0u, h = 0u;
+        uint32_t rec_mode = 0u, w = 0u, h = 0u;
+        memcpy(&rec_mode, param + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF, 4u);
         memcpy(&w, param + ZVP_HIRES_WRITER_PARAM_W_OFF, 4u);
         memcpy(&h, param + ZVP_HIRES_WRITER_PARAM_H_OFF, 4u);
+        g_mock_mpr.seen_rec_mode = rec_mode;
         g_mock_mpr.seen_w = w;
         g_mock_mpr.seen_h = h;
     }
@@ -3850,21 +3853,38 @@ static void test_hires_writer_container_hook(void)
     assert(!zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_HD_8B_420_200M));
     assert(zvp_hires_needs_1080p_container(ZVP_HIRES_MODE_HD_10B_422_150M));
 
-    /* 2. 纯改写辅助函数边界验证 */
+    /* 2. 纯改写辅助函数边界验证（含 recMode 同步与原生 1080p 不误伤校验） */
     uint8_t p[ZVP_HIRES_WRITER_PARAM_SIZE];
     memset(p, 0, sizeof(p));
+    mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF, 49u); /* P100MBPS (4K 100M) */
     mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_W_OFF, 3840u);
     mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_H_OFF, 2160u);
     assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_OFF, p, sizeof(p), false));
     assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_4K_150M, p, sizeof(p), false));
     assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_150M, p, sizeof(p), true));
     assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_150M, p, 16u, false));
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF) == 49u);
     assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_W_OFF) == 3840u);
 
     assert(zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_8B_150M, p, sizeof(p), false));
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF) == ZVP_HIRES_WRITER_RECMODE_HD_50M);
     assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_W_OFF) == 1920u);
     assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_H_OFF) == 1080u);
     assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_8B_150M, p, sizeof(p), false));
+
+    /* 4K 60M (recMode=51) 同样在改写容器尺寸时同步为 P50MBPS (52) */
+    mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF, 51u);
+    mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_W_OFF, 3840u);
+    mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_H_OFF, 2160u);
+    assert(zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_49K_100M, p, sizeof(p), false));
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF) == ZVP_HIRES_WRITER_RECMODE_HD_50M);
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_W_OFF) == 1920u);
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_H_OFF) == 1080u);
+
+    /* 原生 1920x1080（例如 S&Q 120p 100M recMode=49 或 Proxy 1280x720）绝不改写 recMode */
+    mock_mpr_wr32(p + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF, 49u);
+    assert(!zvp_hires_rewrite_writer_param_dims(ZVP_HIRES_MODE_HD_10B_422_150M, p, sizeof(p), false));
+    assert(mock_mpr_rd32(p + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF) == 49u);
 
     /* 3. 内联钩子 Fail-Closed 序言校验与完整挂载/触发/回滚闭环 */
     static const uint8_t stock_prolog[8] = { 0xF8u, 0xB5u, 0x04u, 0x46u, 0x00u, 0xAFu, 0x9Au, 0x48u };
@@ -3901,39 +3921,46 @@ static void test_hires_writer_container_hook(void)
 
     uint8_t caller_param[ZVP_HIRES_WRITER_PARAM_SIZE];
     memset(caller_param, 0, sizeof(caller_param));
+    mock_mpr_wr32(caller_param + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF, 49u);
     mock_mpr_wr32(caller_param + ZVP_HIRES_WRITER_PARAM_W_OFF, 3840u);
     mock_mpr_wr32(caller_param + ZVP_HIRES_WRITER_PARAM_H_OFF, 2160u);
     void *fake_self = (void *)(uintptr_t)0x12345678u;
 
-    /* OFF 态原样透传 3840x2160 */
+    /* OFF 态原样透传 recMode=49 与 3840x2160 */
     assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_rec_mode == 49u);
     assert(g_mock_mpr.seen_w == 3840u && g_mock_mpr.seen_h == 2160u);
     assert(ctx.writer_hook_rewrites == 0u);
 
-    /* 4.9K -> 1080p 8-bit 150M 态：下游收到 1920x1080，且调用方缓冲区未被篡改 */
+    /* 4.9K -> 1080p 8-bit 150M 态：下游收到 recMode=52 + 1920x1080，且调用方缓冲区未被篡改 */
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_8B_150M) == 0);
     assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
     assert(g_mock_mpr.seen_self == fake_self);
+    assert(g_mock_mpr.seen_rec_mode == ZVP_HIRES_WRITER_RECMODE_HD_50M);
     assert(g_mock_mpr.seen_w == 1920u && g_mock_mpr.seen_h == 1080u);
+    assert(mock_mpr_rd32(caller_param + ZVP_HIRES_WRITER_PARAM_RECMODE_OFF) == 49u);
     assert(mock_mpr_rd32(caller_param + ZVP_HIRES_WRITER_PARAM_W_OFF) == 3840u);
     assert(mock_mpr_rd32(caller_param + ZVP_HIRES_WRITER_PARAM_H_OFF) == 2160u);
     assert(ctx.writer_hook_rewrites == 1u);
 
-    /* 4.9K -> 1080p 10-bit 150M 态：同样修正为 1920x1080 */
+    /* 4.9K -> 1080p 10-bit 150M 态：同样修正为 recMode=52 + 1920x1080 */
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_150M) == 0);
     assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_rec_mode == ZVP_HIRES_WRITER_RECMODE_HD_50M);
     assert(g_mock_mpr.seen_w == 1920u && g_mock_mpr.seen_h == 1080u);
     assert(ctx.writer_hook_rewrites == 2u);
 
     /* bypassed=true 时自动旁路 */
     g_mock_mpr.bypassed = true;
     assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_rec_mode == 49u);
     assert(g_mock_mpr.seen_w == 3840u && g_mock_mpr.seen_h == 2160u);
     g_mock_mpr.bypassed = false;
 
-    /* 切到 4.9K -> 4K 150M 时保留 3840x2160 */
+    /* 切到 4.9K -> 4K 150M 时保留 recMode=49 与 3840x2160 */
     assert(zvp_hires_set_mode(&ctx, ZVP_HIRES_MODE_49K_4K_150M) == 0);
     assert(zvp_hires_hook_set_param(fake_self, caller_param) == 0);
+    assert(g_mock_mpr.seen_rec_mode == 49u);
     assert(g_mock_mpr.seen_w == 3840u && g_mock_mpr.seen_h == 2160u);
     assert(ctx.writer_hook_rewrites == 2u);
 
