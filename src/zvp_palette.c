@@ -189,7 +189,13 @@ static void apply_tone_to_ec96(uint32_t y96[96], double gamma_exp, double contra
         double u = pal_clamp((double)y96[i] / 65500.0, 0.0, 1.0);
         double v = zvp_cal_pow(u, gamma_exp);
         double s_curve = v * v * (3.0 - 2.0 * v);
-        v = pal_clamp(v + (s_curve - v) * contrast_boost * 1.4, 0.0, 1.0);
+        if (contrast_boost >= 0.0) {
+            v = pal_clamp(v + (s_curve - v) * contrast_boost * 1.4, 0.0, 1.0);
+        } else {
+            /* 负对比度叠加 4v(1-v) 端区保护包络：锚定黑/白点不漂移起雾 */
+            double env = 4.0 * v * (1.0 - v);
+            v = pal_clamp(v + (s_curve - v) * env * contrast_boost * 1.4, 0.0, 1.0);
+        }
 
         int32_t q = pal_round_i32(v * 65500.0);
         if (q < 0) q = 0;

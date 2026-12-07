@@ -261,6 +261,28 @@ def draw_lut_icon_16(idx: int) -> Image.Image:
     elif idx == 10:
         # 收藏：U+E00A 实心正五角星 (16x16)
         d.polygon(_star_polygon(32.0, 34.0, 25.0, 10.5), fill=255)
+    elif idx == 11:
+        # WB-AB：U+E00B 温度计/冷暖平衡标志 (16x16)
+        d.rounded_rectangle((24, 8, 40, 42), radius=8, outline=255, width=5)
+        d.ellipse((18, 34, 46, 58), outline=255, width=5)
+        d.ellipse((24, 40, 40, 52), fill=255)
+        d.line([(32, 20), (32, 42)], fill=255, width=5)
+        d.line([(44, 16), (54, 16)], fill=255, width=4)
+        d.line([(44, 26), (52, 26)], fill=255, width=4)
+    elif idx == 12:
+        # WB-GM：U+E00C 十字双轴微调坐标标靶 (16x16)
+        d.ellipse((12, 12, 52, 52), outline=255, width=5)
+        d.line([(32, 8), (32, 56)], fill=255, width=4)
+        d.line([(8, 32), (56, 32)], fill=255, width=4)
+        d.ellipse((24, 24, 40, 40), fill=255)
+    elif idx == 13:
+        # 阴影分离色调：U+E00D 左下实心阴影三角+轮廓 (16x16)
+        d.rounded_rectangle((10, 10, 54, 54), radius=6, outline=255, width=5)
+        d.polygon([(12, 14), (12, 52), (50, 52)], fill=255)
+    elif idx == 14:
+        # 高光分离色调：U+E00E 右上实心高光三角+轮廓 (16x16)
+        d.rounded_rectangle((10, 10, 54, 54), radius=6, outline=255, width=5)
+        d.polygon([(14, 12), (52, 12), (52, 50)], fill=255)
     return img.resize((16, 16), Image.Resampling.LANCZOS)
 
 
@@ -288,7 +310,7 @@ def draw_lut_top_icon_20(idx: int) -> Image.Image:
 def append_lut_icons_c(out_path: str) -> None:
     bitmap_bytes: list[int] = []
     glyph_entries: list[tuple[int, int]] = []
-    for idx in range(11):
+    for idx in range(15):
         img = draw_lut_icon_16(idx)
         px = img.tobytes()
         nibbles = [min(15, (b + 8) // 17) for b in px]
@@ -311,7 +333,7 @@ def append_lut_icons_c(out_path: str) -> None:
         top_bitmap.extend(packed)
 
     with open(out_path, "a", encoding="utf-8", newline="\n") as f:
-        f.write("\n/* 内嵌 11 个 16x16 4bpp 抗锯齿 LUT 摄影微调图标 (U+E000..U+E00A) */\n")
+        f.write("\n/* 内嵌 15 个 16x16 4bpp 抗锯齿 LUT 摄影微调图标 (U+E000..U+E00E) */\n")
         f.write("static LV_ATTRIBUTE_LARGE_CONST const uint8_t lut_icon_bitmap[] = {\n")
         for i in range(0, len(bitmap_bytes), 16):
             chunk = ", ".join(f"0x{b:02x}" for b in bitmap_bytes[i:i + 16])
@@ -326,7 +348,7 @@ def append_lut_icons_c(out_path: str) -> None:
         f.write("};\n\n")
         f.write("static const lv_font_fmt_txt_cmap_t lut_icon_cmaps[] = {\n")
         f.write("    {\n")
-        f.write("        .range_start = 0xE000, .range_length = 11, .glyph_id_start = 1,\n")
+        f.write("        .range_start = 0xE000, .range_length = 15, .glyph_id_start = 1,\n")
         f.write("        .unicode_list = NULL, .glyph_id_ofs_list = NULL, .list_length = 0,\n")
         f.write("        .type = LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY\n")
         f.write("    },\n")
@@ -415,14 +437,33 @@ def generate_vietnamese(root: str, font_path: str) -> None:
             append_lut_icons_c(path)
 
 
+def refresh_icons_in_file(out_path: str) -> None:
+    with open(out_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    marker = "\n/* 内嵌"
+    pos = content.find(marker)
+    if pos < 0:
+        raise RuntimeError(f"未在 {out_path} 中找到内嵌图标段标记")
+    with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content[:pos] + "\n")
+    append_lut_icons_c(out_path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--vi-font", metavar="TTF",
         help="Generate only the Vietnamese fonts from Barlow Semi Condensed Regular",
     )
+    parser.add_argument(
+        "--refresh-icons-in", metavar="C_FILE",
+        help="Only refresh embedded LUT icons at the bottom of an existing font C file",
+    )
     args = parser.parse_args()
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if args.refresh_icons_in:
+        refresh_icons_in_file(args.refresh_icons_in)
+        return
     if args.vi_font:
         generate_vietnamese(root, args.vi_font)
         return

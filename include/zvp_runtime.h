@@ -376,6 +376,8 @@ typedef struct zvp_ui {
     lv_obj_t       *btn_cal_enable;
     lv_obj_t       *badge_cal_enable;
     lv_obj_t       *lbl_cal_badge;
+    lv_obj_t       *btn_cal_monitor;
+    lv_obj_t       *lbl_cal_monitor;
     lv_obj_t       *btn_cal_bright;
     lv_obj_t       *lbl_cal_bright;
     lv_obj_t       *btn_cal_compare;

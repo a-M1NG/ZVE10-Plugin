@@ -29,7 +29,8 @@ extern "C" {
 #define ZVP_LUT_BUNDLE_MAX_BYTES  (ZVP_LUT_BUNDLE_HEADER + ZVP_LUT_VISIBLE_LOOKS * ZVP_LUT_BUNDLE_ENTRY + 4u)
 
 #define ZVP_LUT_CFG_MAGIC         0x5A504346u /* "ZPCF" */
-#define ZVP_LUT_CFG_VERSION       4u
+#define ZVP_LUT_CFG_VERSION       5u
+#define ZVP_LUT_CFG_VERSION_V4    4u
 #define ZVP_LUT_CFG_VERSION_V3    3u
 #define ZVP_LUT_STRENGTH_MIN      1u          /* 10% */
 #define ZVP_LUT_STRENGTH_DEFAULT  10u         /* 100% */
@@ -41,6 +42,8 @@ extern "C" {
 #define ZVP_LUT_GRAIN_MAX         5
 #define ZVP_LUT_SOFT_MIN          0
 #define ZVP_LUT_SOFT_MAX          2
+#define ZVP_LUT_EXT_MIN           (-5)
+#define ZVP_LUT_EXT_MAX           5
 
 #define ZVP_LUT_DIR_PATH          "/setting/zvp"
 #define ZVP_LUT_BUNDLE_PATH       "/setting/zvp/zvp_looks.zplook"
@@ -70,6 +73,14 @@ typedef struct zvp_lut_adjust {
     uint8_t fade;
     uint8_t strength10;
 } zvp_lut_adjust_t;
+
+/* 滤镜级独立扩展微调：白平衡双轴偏移与高光/阴影分离色调（不修改 ZPLOOK01 包布局） */
+typedef struct zvp_lut_ext_adjust {
+    int8_t wb_ba;    /* -5..+5 独立色温偏移 (B..A) */
+    int8_t wb_gm;    /* -5..+5 独立色调偏移 (G..M) */
+    int8_t split_sh; /* -5..+5 阴影分离色调 (青..暖) */
+    int8_t split_hi; /* -5..+5 高光分离色调 (青..暖) */
+} zvp_lut_ext_adjust_t;
 
 /* 单槽位解码后的完整硬件包（同时供微调与调色盘合成使用） */
 typedef struct zvp_lut_slot_packet {
@@ -122,7 +133,7 @@ typedef struct zvp_lut_cfg_disk_v3 {
     uint32_t           crc32;
 } zvp_lut_cfg_disk_v3_t;
 
-typedef struct zvp_lut_cfg_disk {
+typedef struct zvp_lut_cfg_disk_v4 {
     uint32_t           magic;
     uint32_t           version;
     char               selected_id[ZVP_LUT_ID_BYTES];
@@ -134,6 +145,21 @@ typedef struct zvp_lut_cfg_disk {
     uint8_t            favorite_count;
     uint8_t            fav_reserved[3];
     uint32_t           crc32;
+} zvp_lut_cfg_disk_v4_t;
+
+typedef struct zvp_lut_cfg_disk {
+    uint32_t               magic;
+    uint32_t               version;
+    char                   selected_id[ZVP_LUT_ID_BYTES];
+    zvp_lut_cfg_look_t     looks[ZVP_LUT_VISIBLE_LOOKS];
+    int8_t                 sharpness[ZVP_LUT_VISIBLE_LOOKS];
+    uint8_t                grain[ZVP_LUT_VISIBLE_LOOKS];
+    uint8_t                soft[ZVP_LUT_VISIBLE_LOOKS];
+    char                   favorite_ids[ZVP_LUT_VISIBLE_LOOKS][ZVP_LUT_ID_BYTES];
+    uint8_t                favorite_count;
+    uint8_t                fav_reserved[3];
+    zvp_lut_ext_adjust_t   ext_looks[ZVP_LUT_VISIBLE_LOOKS];
+    uint32_t               crc32;
 } zvp_lut_cfg_disk_t;
 
 typedef struct zvp_lut_preview_info {
@@ -156,7 +182,11 @@ typedef enum {
     ZVP_LUT_PARAM_SHARPNESS  = 6,
     ZVP_LUT_PARAM_GRAIN      = 7,
     ZVP_LUT_PARAM_SOFT       = 8,
-    ZVP_LUT_PARAM_COUNT      = 9
+    ZVP_LUT_PARAM_WB_BA      = 9,
+    ZVP_LUT_PARAM_WB_GM      = 10,
+    ZVP_LUT_PARAM_SPLIT_SH   = 11,
+    ZVP_LUT_PARAM_SPLIT_HI   = 12,
+    ZVP_LUT_PARAM_COUNT      = 13
 } zvp_lut_param_t;
 
 typedef struct zvp_lut_platform_ops {
@@ -189,12 +219,13 @@ typedef struct zvp_lut_ctx {
     bool     cfg_dirty;
 
     /* 三级独立微调草稿会话与取消回滚快照 */
-    bool             fine_editing;
-    uint32_t         fine_sel;
-    zvp_lut_adjust_t fine_saved_adjust;
-    int8_t           fine_saved_sharpness;
-    uint8_t          fine_saved_grain;
-    uint8_t          fine_saved_soft;
+    bool                 fine_editing;
+    uint32_t             fine_sel;
+    zvp_lut_adjust_t     fine_saved_adjust;
+    zvp_lut_ext_adjust_t fine_saved_ext;
+    int8_t               fine_saved_sharpness;
+    uint8_t              fine_saved_grain;
+    uint8_t              fine_saved_soft;
 
     uint32_t bundle_digest;
     uint32_t bundle_size;
@@ -202,11 +233,12 @@ typedef struct zvp_lut_ctx {
     uint32_t active_sel;
     int8_t   native_sharpness;
 
-    char             look_ids[ZVP_LUT_NUM_SLOTS][ZVP_LUT_ID_BYTES];
-    char             look_names[ZVP_LUT_NUM_SLOTS][ZVP_LUT_NAME_BYTES];
-    char             look_short_names[ZVP_LUT_NUM_SLOTS][ZVP_LUT_SHORT_BYTES];
-    zvp_lut_adjust_t default_adjust[ZVP_LUT_NUM_SLOTS];
-    zvp_lut_adjust_t adjust[ZVP_LUT_NUM_SLOTS];
+    char                 look_ids[ZVP_LUT_NUM_SLOTS][ZVP_LUT_ID_BYTES];
+    char                 look_names[ZVP_LUT_NUM_SLOTS][ZVP_LUT_NAME_BYTES];
+    char                 look_short_names[ZVP_LUT_NUM_SLOTS][ZVP_LUT_SHORT_BYTES];
+    zvp_lut_adjust_t     default_adjust[ZVP_LUT_NUM_SLOTS];
+    zvp_lut_adjust_t     adjust[ZVP_LUT_NUM_SLOTS];
+    zvp_lut_ext_adjust_t ext_adjust[ZVP_LUT_NUM_SLOTS];
     int8_t           sharpness[ZVP_LUT_NUM_SLOTS];
     uint8_t          grain[ZVP_LUT_NUM_SLOTS];
     uint8_t          soft[ZVP_LUT_NUM_SLOTS];
@@ -233,6 +265,8 @@ typedef struct zvp_lut_ctx {
 /* 纯工具与校验接口 */
 uint32_t zvp_lut_crc32(const void *data, size_t len);
 bool     zvp_lut_adjust_valid(zvp_lut_adjust_t a);
+bool     zvp_lut_ext_adjust_valid(const zvp_lut_ext_adjust_t *ext);
+void     zvp_lut_ext_adjust_zero(zvp_lut_ext_adjust_t *ext);
 bool     zvp_lut_sharpness_valid(int value);
 bool     zvp_lut_grain_valid(int value);
 bool     zvp_lut_soft_valid(int value);
@@ -240,6 +274,10 @@ uint32_t zvp_lut_pack_adjust(zvp_lut_adjust_t a);
 zvp_lut_adjust_t zvp_lut_unpack_adjust(uint32_t bits);
 const char *zvp_lut_short_display_name(const char *look_id, const char *raw_name);
 void     zvp_lut_fill_stock_packet(zvp_lut_slot_packet_t *out_pkt);
+void     zvp_lut_apply_adjust_ext_to_packet(const zvp_lut_slot_packet_t *src_pkt,
+                                            zvp_lut_adjust_t adj,
+                                            const zvp_lut_ext_adjust_t *ext,
+                                            zvp_lut_slot_packet_t *out_pkt);
 void     zvp_lut_apply_adjust_to_packet(const zvp_lut_slot_packet_t *src_pkt,
                                         zvp_lut_adjust_t adj,
                                         zvp_lut_slot_packet_t *out_pkt);

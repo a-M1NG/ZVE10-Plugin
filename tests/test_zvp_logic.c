@@ -2089,6 +2089,10 @@ static void test_lut_core_and_bundle(void)
     assert(strcmp(ctx.look_ids[55], "hasselblad-x2d") == 0 && strcmp(ctx.look_short_names[55], "HNCS+") == 0);
     assert(strcmp(ctx.look_ids[56], "hasselblad-hncsf") == 0 && strcmp(ctx.look_names[56], "HNCS") == 0 && strcmp(ctx.look_short_names[56], "HNCS") == 0);
     assert(memcmp(g_mock_lut_bundle_disk, g_zvp_zplook_default_blob, G_ZVP_ZPLOOK_DEFAULT_BLOB_SIZE) == 0);
+    /* 二次冷启动时已持久化的新版默认包不得误触发 stale_builtin，须直接走闪存缓存并保持 embed_kind==1 */
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_boot_activate(&ctx) == 0);
+    assert(!ctx.bundle_from_embedded && ctx.active_embed_kind == 1u);
 
     /* 8f. 同 CRC32 碰撞保护: 即使新旧包 digest 碰巧相等，只要字节不同，hot_import 仍须执行物理 SHM 更新 */
     assert(zvp_lut_hot_import_bytes(&ctx, g_mock_lut_sd_disk, g_mock_lut_sd_disk_len, 1, false) == 0);
@@ -4305,6 +4309,247 @@ static void test_lut_negative_contrast_curve(void)
     }
 }
 
+static int8_t test_sext7(uint32_t b)
+{
+    uint32_t v = b & 0x7Fu;
+    return (v & 0x40u) ? (int8_t)(v | 0xFFFFFF80u) : (int8_t)v;
+}
+
+static void test_lut_strength_blend_coef8_sat_wb_split_v4_migration(void)
+{
+    /* 1. 二.1: <=100% 强度优先走硬件 lut_blend_y/c (保留 7-bit 网格无量化损失)，>100% 缩放网格 */
+    zvp_lut_slot_packet_t base, out5, out1;
+    zvp_lut_fill_stock_packet(&base);
+    for (uint32_t i = 0u; i < ZVP_COLOR_LUT3D_ENTRIES; i++) {
+        base.grid1620[i] = (((uint32_t)(-5) & 0x7Fu) << 16) |
+                           (((uint32_t)9 & 0x7Fu) << 8) |
+                           ((uint32_t)(-7) & 0x7Fu);
+    }
+    base.lut_blend_y = 32u;
+    base.lut_blend_c = 28u;
+
+    zvp_lut_adjust_t a5 = { .strength10 = 5u };
+    zvp_lut_apply_adjust_ext_to_packet(&base, a5, NULL, &out5);
+    assert(memcmp(out5.grid1620, base.grid1620, sizeof(base.grid1620)) == 0);
+    assert(out5.lut_blend_y == 16u);
+    assert(out5.lut_blend_c == 14u);
+
+    zvp_lut_adjust_t a1 = { .strength10 = 1u };
+    zvp_lut_apply_adjust_ext_to_packet(&base, a1, NULL, &out1);
+    assert(memcmp(out1.grid1620, base.grid1620, sizeof(base.grid1620)) == 0);
+    assert(out1.lut_blend_y >= 1u && out1.lut_blend_c >= 1u);
+
+    /* 2. 二.2: 饱和度改走 YCbCr 8-Coef，保 3x3 矩阵不动，同时联动 dyn_sat_mul_q10 与低饱和 lut_blend_c */
+    zvp_lut_slot_packet_t out_sat_hi, out_sat_lo;
+    zvp_lut_adjust_t a_sat_hi = { .saturation = 5, .strength10 = 10u };
+    zvp_lut_adjust_t a_sat_lo = { .saturation = -5, .strength10 = 10u };
+    zvp_lut_apply_adjust_ext_to_packet(&base, a_sat_hi, NULL, &out_sat_hi);
+    assert(memcmp(out_sat_hi.photo_matrix, base.photo_matrix, sizeof(base.photo_matrix)) == 0);
+    assert(memcmp(out_sat_hi.live_matrix, base.live_matrix, sizeof(base.live_matrix)) == 0);
+    assert(out_sat_hi.photo_coef[4] > base.photo_coef[4] && out_sat_hi.live_coef[7] > base.live_coef[7]);
+    assert(out_sat_hi.dyn_sat_mul_q10 > base.dyn_sat_mul_q10);
+
+    zvp_lut_apply_adjust_ext_to_packet(&base, a_sat_lo, NULL, &out_sat_lo);
+    assert(memcmp(out_sat_lo.photo_matrix, base.photo_matrix, sizeof(base.photo_matrix)) == 0);
+    assert(out_sat_lo.photo_coef[4] < base.photo_coef[4]);
+    assert(out_sat_lo.lut_blend_c < base.lut_blend_c && out_sat_lo.lut_blend_c >= 1u);
+    assert(out_sat_lo.dyn_sat_mul_q10 < base.dyn_sat_mul_q10);
+
+    /* 调色盘负对比度（STYLE ny > 0）4v(1-v) 端区防起雾保护 */
+    zvp_palette_ctx_t pal;
+    zvp_palette_init(&pal);
+    zvp_palette_set_enabled(&pal, true);
+    zvp_palette_set_coords(&pal, ZVP_PALETTE_MODE_STYLE, 0, 80);
+    zvp_lut_slot_packet_t lin_base, pal_out;
+    zvp_lut_fill_stock_packet(&lin_base);
+    for (uint32_t i = 0u; i < 96u; i++) {
+        lin_base.ec_sub1_y96[i] = (i * 65500u) / 95u;
+    }
+    zvp_palette_compose_packet(&pal, &lin_base, &pal_out);
+    assert(pal_out.ec_sub1_y96[0] == 0u);
+    assert(pal_out.ec_sub1_y96[95] == 65500u);
+
+    /* 3. 二.3: Per-Look WB Shift + Split-Toning (经 g_zvp_stock_lut3d_perm 置换写入) */
+    zvp_lut_slot_packet_t zero_lut_base, ext_out;
+    zvp_lut_fill_stock_packet(&zero_lut_base);
+    memset(zero_lut_base.grid1620, 0, sizeof(zero_lut_base.grid1620));
+    zvp_lut_ext_adjust_t ext = { .wb_ba = 5, .wb_gm = -3, .split_sh = -4, .split_hi = 4 };
+    zvp_lut_adjust_t adj10 = { .strength10 = 10u };
+    zvp_lut_apply_adjust_ext_to_packet(&zero_lut_base, adj10, &ext, &ext_out);
+    assert(ext_out.photo_matrix[0] > 1024 && ext_out.photo_matrix[4] > 1024 && ext_out.photo_matrix[8] < 1024);
+    assert(ext_out.live_matrix[0] == ext_out.photo_matrix[0]);
+
+    uint16_t hw_sh1 = g_zvp_stock_lut3d_perm[1u * 81u + 4u * 9u + 4u];
+    uint16_t hw_sh0 = g_zvp_stock_lut3d_perm[0u * 81u + 4u * 9u + 4u];
+    uint16_t hw_hi3 = g_zvp_stock_lut3d_perm[3u * 81u + 4u * 9u + 4u];
+    uint16_t hw_hi4 = g_zvp_stock_lut3d_perm[4u * 81u + 4u * 9u + 4u];
+    int8_t sh1_cb = test_sext7(ext_out.grid1620[hw_sh1] >> 8);
+    int8_t sh1_cr = test_sext7(ext_out.grid1620[hw_sh1]);
+    int8_t sh0_cb = test_sext7(ext_out.grid1620[hw_sh0] >> 8);
+    int8_t hi3_cb = test_sext7(ext_out.grid1620[hw_hi3] >> 8);
+    int8_t hi3_cr = test_sext7(ext_out.grid1620[hw_hi3]);
+    int8_t hi4_cb = test_sext7(ext_out.grid1620[hw_hi4] >> 8);
+    assert(sh1_cb > 0 && sh1_cr < 0);
+    assert(sh0_cb > 0 && sh0_cb < sh1_cb);
+    assert(hi3_cb < 0 && hi3_cr > 0);
+    assert(hi4_cb < 0 && -hi4_cb < -hi3_cb);
+
+    /* 4. zvp_color.cfg v4 -> v5 迁移 + 13 参数调节/取消回滚/重启持久化 */
+    reset_mock_lut_hw_and_disk();
+    zvp_lut_platform_ops_t ops;
+    init_default_lut_ops(&ops);
+    zvp_lut_ctx_t ctx;
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_load_bundle_and_cfg(&ctx) == 0);
+
+    zvp_lut_cfg_disk_v4_t v4;
+    memset(&v4, 0, sizeof(v4));
+    v4.magic = ZVP_LUT_CFG_MAGIC;
+    v4.version = ZVP_LUT_CFG_VERSION_V4;
+    memcpy(v4.selected_id, ctx.look_ids[6], ZVP_LUT_ID_BYTES);
+    memcpy(v4.looks[0].id, ctx.look_ids[6], ZVP_LUT_ID_BYTES);
+    v4.looks[0].adjust = ctx.default_adjust[6];
+    v4.looks[0].adjust.contrast = 3;
+    v4.sharpness[0] = -2;
+    v4.favorite_count = 1u;
+    memcpy(v4.favorite_ids[0], ctx.look_ids[6], ZVP_LUT_ID_BYTES);
+    v4.crc32 = zvp_lut_crc32(&v4, sizeof(v4) - sizeof(v4.crc32));
+    memcpy(g_mock_lut_cfg_disk, &v4, sizeof(v4));
+    g_mock_lut_cfg_disk_len = sizeof(v4);
+
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_boot_activate(&ctx) == 0);
+    assert(ctx.active_sel == 6u);
+    assert(ctx.adjust[6].contrast == 3 && ctx.sharpness[6] == -2);
+    assert(ctx.ext_adjust[6].wb_ba == 0 && ctx.ext_adjust[6].split_hi == 0);
+    assert(zvp_lut_is_favorite(&ctx, 6u));
+
+    /* 验证新扩展参数边界、草稿回滚与 v5 持久化 */
+    int cur = 0, lo = 0, hi = 0, zero = 0;
+    bool bipolar = false;
+    assert(zvp_lut_get_param_bounds(&ctx, ZVP_LUT_PARAM_WB_BA, &cur, &lo, &hi, &zero, &bipolar) == 0);
+    assert(lo == -5 && hi == 5 && zero == 0 && bipolar && cur == 0);
+    assert(zvp_lut_begin_fine_tune(&ctx, 6u) == 0);
+    assert(zvp_lut_adjust_param_step(&ctx, ZVP_LUT_PARAM_WB_BA, 4) == 0);
+    assert(zvp_lut_adjust_param_step(&ctx, ZVP_LUT_PARAM_SPLIT_SH, -3) == 0);
+    assert(ctx.ext_adjust[6].wb_ba == 4 && ctx.ext_adjust[6].split_sh == -3);
+    assert(zvp_lut_slot_is_modified(&ctx, 6u));
+    assert(zvp_lut_cancel_fine_tune(&ctx) == 0);
+    assert(ctx.ext_adjust[6].wb_ba == 0 && ctx.ext_adjust[6].split_sh == 0);
+
+    assert(zvp_lut_begin_fine_tune(&ctx, 6u) == 0);
+    assert(zvp_lut_set_param_value(&ctx, ZVP_LUT_PARAM_WB_GM, -4) == 0);
+    assert(zvp_lut_set_param_value(&ctx, ZVP_LUT_PARAM_SPLIT_HI, 5) == 0);
+    assert(zvp_lut_commit_fine_tune(&ctx) == 0);
+    assert(g_mock_lut_cfg_disk_len == sizeof(zvp_lut_cfg_disk_t));
+
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_boot_activate(&ctx) == 0);
+    assert(ctx.ext_adjust[6].wb_gm == -4 && ctx.ext_adjust[6].split_hi == 5);
+}
+
+static void test_color_cal_monitor_lut_slog(void)
+{
+    init_mock_factory_slot0();
+    g_mock_cal_cfg_exists = false;
+    g_mock_cal_cfg_len = 0u;
+
+    zvp_cal_hw_payload_t linear_base;
+    memset(&linear_base, 0, sizeof(linear_base));
+    linear_base.mtx_a[0] = linear_base.mtx_a[4] = linear_base.mtx_a[8] = ZVP_CAL_MTX_UNIT_Q9;
+    for (uint32_t ch = 0u; ch < 3u; ch++) {
+        for (uint32_t i = 0u; i < ZVP_CAL_LUT_POINTS; i++) {
+            linear_base.lut_ch[ch][i] = (uint16_t)((i == 32u) ? ZVP_CAL_LUT_MAX_VAL : (i * 64u));
+        }
+    }
+
+    /* 1. 验证 4 种监看 LUT 曲线严格单调、边界安全、S-Log3 18% 灰映射与灰轴矩阵保真 */
+    for (uint8_t m = ZVP_CAL_MON_SLOG3_CINE; m < ZVP_CAL_MON_COUNT; m++) {
+        zvp_cal_hw_payload_t out;
+        zvp_cal_params_t zp;
+        zvp_cal_params_zero(&zp);
+        zvp_cal_build_payload_ex(&linear_base, &zp, false, m, &out);
+        assert(out.lut_ch[0][0] == 0u);
+        assert(out.lut_ch[0][32] <= ZVP_CAL_LUT_MAX_VAL && out.lut_ch[0][32] > 1700u);
+        for (uint32_t i = 1u; i < ZVP_CAL_LUT_POINTS; i++) {
+            assert(out.lut_ch[0][i] >= out.lut_ch[0][i - 1u]);
+            assert(out.lut_ch[0][i] == out.lut_ch[1][i] && out.lut_ch[0][i] == out.lut_ch[2][i]);
+        }
+        /* 每行之和必须为 1.0 (512 +/- 6)，中性灰无偏色 */
+        for (uint32_t r = 0u; r < 3u; r++) {
+            int32_t row_sum = s11(out.mtx_a[0u * 3u + r]) +
+                              s11(out.mtx_a[1u * 3u + r]) +
+                              s11(out.mtx_a[2u * 3u + r]);
+            assert(row_sum >= 506 && row_sum <= 518);
+        }
+        if (m == ZVP_CAL_MON_SLOG3_CINE || m == ZVP_CAL_MON_SLOG3) {
+            /* 索引 13 (x=0.40625 约 18% 灰) 应落在 Rec.709 中灰区间 [0.35, 0.50] = [716, 1024] */
+            assert(out.lut_ch[0][13] >= 716u && out.lut_ch[0][13] <= 1024u);
+            /* 暗部 (i=3, x=0.09375, c=95.9) 黑位极低，不发灰 */
+            assert(out.lut_ch[0][3] <= 40u);
+        }
+    }
+
+    /* 2. 验证不开启屏幕校色时可单独激活 S-Log 仅监看还原、对比原色与持久化复原 */
+    zvp_color_cal_platform_ops_t ops = {
+        .phys_read         = mock_cal_phys_read,
+        .phys_write        = mock_cal_phys_write,
+        .read_file         = mock_cal_read_file,
+        .atomic_write_file = mock_cal_write_file,
+        .remove_file       = mock_cal_remove_file,
+    };
+    zvp_color_cal_ctx_t ctx;
+    zvp_color_cal_init(&ctx, &ops);
+    assert(zvp_color_cal_boot_activate(&ctx) == 0);
+    assert(!ctx.enabled && ctx.monitor_lut == ZVP_CAL_MON_OFF);
+
+    assert(zvp_color_cal_set_monitor_lut(&ctx, ZVP_CAL_MON_SLOG3_CINE, true, 1000u) == 0);
+    assert(!ctx.enabled && ctx.monitor_lut == ZVP_CAL_MON_SLOG3_CINE);
+    assert(g_mock_cal_dirty_flag == 1u);
+    uint16_t cur_mtx[9];
+    memcpy(cur_mtx, g_mock_cal_slot0_mtxa, sizeof(cur_mtx));
+    assert(s11(cur_mtx[0]) > 512);
+
+    /* 一键对比原色恢复出厂基准，再切回 S-Log3.Cine */
+    assert(zvp_color_cal_toggle_compare(&ctx, 1100u) == 0);
+    assert(ctx.compare_original);
+    memcpy(cur_mtx, g_mock_cal_slot0_mtxa, sizeof(cur_mtx));
+    assert(cur_mtx[0] == 512 && cur_mtx[4] == 512 && cur_mtx[8] == 512);
+    assert(zvp_color_cal_toggle_compare(&ctx, 1200u) == 0);
+    assert(!ctx.compare_original);
+
+    /* 与屏幕校色叠加不溢出 Q2.9 */
+    assert(zvp_color_cal_step_param(&ctx, ZVP_CAL_PARAM_TEMP, 10, 1300u) == 0);
+    assert(ctx.enabled && ctx.monitor_lut == ZVP_CAL_MON_SLOG3_CINE);
+    assert(zvp_color_cal_flush_cfg(&ctx) == 0);
+
+    init_mock_factory_slot0();
+    zvp_color_cal_ctx_t ctx2;
+    zvp_color_cal_init(&ctx2, &ops);
+    assert(zvp_color_cal_boot_activate(&ctx2) == 0);
+    assert(ctx2.enabled && ctx2.monitor_lut == ZVP_CAL_MON_SLOG3_CINE);
+    assert(ctx2.params.vals[ZVP_CAL_PARAM_TEMP] == 10);
+
+    /* 3. 验证旧 cal.cfg v2 (monitor_lut=0) 无损兼容性与关机卸载清理 */
+    zvp_cal_cfg_disk_t old_v2;
+    memset(&old_v2, 0, sizeof(old_v2));
+    old_v2.magic = ZVP_CAL_CFG_MAGIC;
+    old_v2.version = ZVP_CAL_CFG_VERSION;
+    old_v2.enabled = 1u;
+    old_v2.active_bright = ZVP_CAL_BRIGHT_0;
+    old_v2.monitor_lut = 0u; /* 旧版 reserved[0] = 0 */
+    old_v2.crc32 = zvp_cal_crc32(&old_v2, offsetof(zvp_cal_cfg_disk_t, crc32));
+    memcpy(g_mock_cal_cfg_file, &old_v2, sizeof(old_v2));
+    g_mock_cal_cfg_len = sizeof(old_v2);
+    g_mock_cal_cfg_exists = true;
+
+    zvp_color_cal_init(&ctx2, &ops);
+    assert(zvp_color_cal_boot_activate(&ctx2) == 0);
+    assert(ctx2.enabled && ctx2.monitor_lut == ZVP_CAL_MON_OFF);
+    assert(zvp_color_cal_shutdown_reset(&ctx2, true) == 0);
+    assert(ctx2.monitor_lut == ZVP_CAL_MON_OFF);
+}
+
 int main(void)
 {
     test_gate_logic();
@@ -4325,10 +4570,12 @@ int main(void)
     test_lut_favorites_and_v3_migration();
     test_lut_dyn_chroma_compensation();
     test_lut_negative_contrast_curve();
+    test_lut_strength_blend_coef8_sat_wb_split_v4_migration();
     test_menu_touch_logic();
     test_color_cal_logic();
     test_color_cal_source_templates();
     test_color_cal_multi_brightness();
+    test_color_cal_monitor_lut_slog();
     test_shutter_burst_exposure_logic();
     test_palette_and_multi_float_touch();
     test_fn_long_press_palette_and_short_replay();

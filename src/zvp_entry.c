@@ -662,7 +662,10 @@ int zvp_runtime_sync_palette(uint64_t now_ms, bool force)
         zvp_lut_slot_packet_t comp_pkt;
         bool has_base = zvp_lut_get_base_slot_packet(&g_rt.lut, g_rt.lut.active_sel, &base_pkt);
         if (has_base) {
-            zvp_lut_apply_adjust_to_packet(&base_pkt, g_rt.lut.adjust[g_rt.lut.active_sel], &adj_pkt);
+            zvp_lut_apply_adjust_ext_to_packet(&base_pkt,
+                                               g_rt.lut.adjust[g_rt.lut.active_sel],
+                                               &g_rt.lut.ext_adjust[g_rt.lut.active_sel],
+                                               &adj_pkt);
         }
         zvp_palette_compose_packet(&g_rt.palette, has_base ? &adj_pkt : NULL, &comp_pkt);
         rc = zvp_lut_apply_palette_override(&g_rt.lut, &comp_pkt, true);

@@ -30,6 +30,22 @@ static const zvp_cal_bright_label_info_t s_bright_labels[ZVP_CAL_BRIGHT_COUNT] =
     { ZVP_TR("晴朗天气", "Sunny Wx", "Ngoài nắng"),  ZVP_TR("晴天", "Sunny", "Nắng") },
 };
 
+static const zvp_cal_bright_label_info_t s_monitor_labels[ZVP_CAL_MON_COUNT] = {
+    { ZVP_TR("关闭",        "OFF",        "Tắt"),       ZVP_TR("关闭",    "OFF",      "Tắt") },
+    { "S-Log3.Cine",        "SL3.Cine" },
+    { "S-Log3",             "SL3" },
+    { "S-Log2",             "SL2" },
+    { "HLG -> 709",         "HLG" },
+};
+
+static bool cal_is_active_vph(const zvp_color_cal_ctx_t *ctx)
+{
+    if (!ctx || ctx->compare_original) {
+        return false;
+    }
+    return ctx->enabled || (ctx->monitor_lut > ZVP_CAL_MON_OFF && ctx->monitor_lut < ZVP_CAL_MON_COUNT);
+}
+
 static const zvp_cal_preset_info_t s_cal_presets[ZVP_CAL_PRESET_COUNT] = {
     { ZVP_TR("自定义调节", "Custom Adjust", "Tự chỉnh"),     ZVP_TR("自定义", "Custom", "Tùy chỉnh"),   { {   0,   0,   0,   0,   0,   0,   0,   0 } } },
     { ZVP_TR("D65 标准中性", "D65 Standard", "Chuẩn D65"),    ZVP_TR("D65标准", "D65 Std", "D65"), { {   6,   2,   0,   2,   0,   0,   0,   0 } } },
@@ -79,6 +95,12 @@ const char *zvp_cal_bright_label(uint8_t level, bool short_fmt)
 {
     uint8_t idx = (level < ZVP_CAL_BRIGHT_COUNT) ? level : (uint8_t)ZVP_CAL_BRIGHT_0;
     return short_fmt ? s_bright_labels[idx].short_name : s_bright_labels[idx].full_name;
+}
+
+const char *zvp_cal_monitor_label(uint8_t mode, bool short_fmt)
+{
+    uint8_t idx = (mode < ZVP_CAL_MON_COUNT) ? mode : (uint8_t)ZVP_CAL_MON_OFF;
+    return short_fmt ? s_monitor_labels[idx].short_name : s_monitor_labels[idx].full_name;
 }
 
 static void sync_active_profile_to_ctx(zvp_color_cal_ctx_t *ctx)
@@ -225,14 +247,128 @@ static uint16_t pack_11bit_signed(double val_f)
     return (uint16_t)((uint32_t)q & 0x7FFu);
 }
 
+static double rec709_filmic_oetf(double lin)
+{
+    if (lin <= 0.0) {
+        return 0.0;
+    }
+    /* 在 0..0.25 严格线性保真（锚定 18% 灰），0.25 以上 C1 连续平滑高光滚降防止爆白死切 */
+    double m = (lin <= 0.25) ? lin : (0.25 + 0.75 * ((lin - 0.25) / ((lin - 0.25) + 0.75)));
+    if (m < 0.018) {
+        return clamp01(4.5 * m);
+    }
+    return clamp01(1.099 * zvp_cal_pow(m, 0.45) - 0.099);
+}
+
+static double eval_monitor_1d(uint8_t mode, double x)
+{
+    x = clamp01(x);
+    if (mode == ZVP_CAL_MON_SLOG3_CINE || mode == ZVP_CAL_MON_SLOG3) {
+        double c = x * 1023.0;
+        double lin;
+        if (c >= 171.2102946929) {
+            lin = zvp_cal_pow(10.0, (c - 420.0) / 261.5) * 0.19 - 0.01;
+        } else {
+            lin = (c - 95.0) * 0.01125 / (171.2102946929 - 95.0);
+        }
+        return rec709_filmic_oetf(lin);
+    }
+    if (mode == ZVP_CAL_MON_SLOG2) {
+        double lin;
+        if (x >= 0.030001222851889303) {
+            lin = (zvp_cal_pow(10.0, (x - 0.616596 - 0.03) / 0.432699) - 0.037584) / 0.9;
+        } else {
+            lin = ((x - 0.030001222851889303) / 3.53881278538813) / 0.9;
+        }
+        return rec709_filmic_oetf(lin);
+    }
+    if (mode == ZVP_CAL_MON_HLG) {
+        double lin;
+        if (x <= 0.5) {
+            lin = (x * x) / 3.0;
+        } else {
+            lin = (cal_exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+        }
+        return rec709_filmic_oetf(lin * 1.6);
+    }
+    return x;
+}
+
+static double sample_base_lut_linear(const uint16_t lut_pts[ZVP_CAL_LUT_POINTS], double u)
+{
+    u = clamp01(u);
+    double pos = u * (double)(ZVP_CAL_LUT_POINTS - 1u);
+    uint32_t i0 = (uint32_t)pos;
+    if (i0 >= (ZVP_CAL_LUT_POINTS - 1u)) {
+        return clamp01((double)(lut_pts[ZVP_CAL_LUT_POINTS - 1u] & ZVP_CAL_LUT_MAX_VAL) / (double)ZVP_CAL_LUT_MAX_VAL);
+    }
+    double frac = pos - (double)i0;
+    double y0 = (double)(lut_pts[i0] & ZVP_CAL_LUT_MAX_VAL) / (double)ZVP_CAL_LUT_MAX_VAL;
+    double y1 = (double)(lut_pts[i0 + 1u] & ZVP_CAL_LUT_MAX_VAL) / (double)ZVP_CAL_LUT_MAX_VAL;
+    return clamp01(y0 + frac * (y1 - y0));
+}
+
+static void get_monitor_gamut_matrix(uint8_t mode, double out_m[3][3])
+{
+    /* 各标准宽色域 -> Rec.709 矩阵及温和混入系数（严格每行和=1.0，零灰阶偏色并防 Q2.9 溢出） */
+    static const double k_m_slog3_cine[3][3] = {
+        {  1.8468, -0.5259, -0.3208 },
+        { -0.1444,  1.2512, -0.1068 },
+        {  0.0009, -0.1320,  1.1311 }
+    };
+    static const double k_m_slog3[3][3] = {
+        {  1.7634, -0.4910, -0.2724 },
+        { -0.1506,  1.2528, -0.1022 },
+        { -0.0110, -0.1059,  1.1169 }
+    };
+    static const double k_m_slog2[3][3] = {
+        {  1.8270, -0.5500, -0.2770 },
+        { -0.1320,  1.2400, -0.1080 },
+        { -0.0150, -0.1250,  1.1400 }
+    };
+    static const double k_m_hlg[3][3] = {
+        {  1.6605, -0.5876, -0.0728 },
+        { -0.1246,  1.1329, -0.0083 },
+        { -0.0182, -0.1006,  1.1187 }
+    };
+    const double (*src)[3] = NULL;
+    double alpha = 0.0;
+    if (mode == ZVP_CAL_MON_SLOG3_CINE) {
+        src = k_m_slog3_cine; alpha = 0.65;
+    } else if (mode == ZVP_CAL_MON_SLOG3) {
+        src = k_m_slog3; alpha = 0.68;
+    } else if (mode == ZVP_CAL_MON_SLOG2) {
+        src = k_m_slog2; alpha = 0.65;
+    } else if (mode == ZVP_CAL_MON_HLG) {
+        src = k_m_hlg; alpha = 0.55;
+    }
+    for (uint32_t r = 0u; r < 3u; r++) {
+        double row_sum = 0.0;
+        for (uint32_t c = 0u; c < 3u; c++) {
+            double id = (r == c) ? 1.0 : 0.0;
+            double v = src ? (id + alpha * (src[r][c] - id)) : id;
+            out_m[r][c] = v;
+            row_sum += v;
+        }
+        /* 行和精确归一化到 1.0000，确保灰度阶完全中性 */
+        if (row_sum > 0.01) {
+            for (uint32_t c = 0u; c < 3u; c++) {
+                out_m[r][c] /= row_sum;
+            }
+        }
+    }
+}
+
 /*
- * 结合出厂原厂基准 (Matrix A + 3x33 1D LUT) 叠加用户实时校色参数：
- * 1) 1D LUT 负责 Gamma 幂次 + 平滑 S 曲线对比度（保留出厂非线性基准）；
- * 2) 3x3 CCM (Matrix A) 负责 BT.601 饱和度矩阵与亮度归一化 RGB 增益/色温/色调。
+ * 结合出厂原厂基准 (Matrix A + 3x33 1D LUT) 叠加仅监看 Log->709 还原与用户实时校色参数：
+ * 1) 1D LUT：先映射 Log->709（若启用），再按出厂非线性基准采样并叠加 Gamma + S 曲线对比度；
+ * 2) 3x3 CCM：user_cal_rgb * M_gamut_mon * OrigMtxA（严格保灰轴且纯 RAM 仅作用于 LCD）。
  */
-void zvp_cal_build_payload(const zvp_cal_hw_payload_t *factory_base,
-                           const zvp_cal_params_t *params,
-                           zvp_cal_hw_payload_t *out_payload)
+void zvp_cal_build_payload_ex(const zvp_cal_hw_payload_t *factory_base,
+                              const zvp_cal_params_t *params,
+                              bool apply_cal_params,
+                              uint8_t monitor_lut,
+                              zvp_cal_hw_payload_t *out_payload)
 {
     if (!out_payload) {
         return;
@@ -246,12 +382,13 @@ void zvp_cal_build_payload(const zvp_cal_hw_payload_t *factory_base,
     }
 
     zvp_cal_params_t p;
-    if (params) {
+    if (apply_cal_params && params) {
         p = *params;
     } else {
         zvp_cal_params_zero(&p);
     }
 
+    bool mon_active = (monitor_lut > ZVP_CAL_MON_OFF && monitor_lut < ZVP_CAL_MON_COUNT);
     bool all_zero = true;
     for (uint32_t i = 0u; i < ZVP_CAL_PARAM_COUNT; i++) {
         if (p.vals[i] != 0) {
@@ -259,12 +396,12 @@ void zvp_cal_build_payload(const zvp_cal_hw_payload_t *factory_base,
             break;
         }
     }
-    if (all_zero) {
+    if (all_zero && !mon_active) {
         *out_payload = base;
         return;
     }
 
-    /* --- 1. 构造 1D LUT 曲线映射 (Gamma + Contrast)，叠加以出厂原厂曲线为输入 --- */
+    /* --- 1. 构造 1D LUT 曲线映射 (Log->709 监看 + Gamma + Contrast) --- */
     double gamma_val = (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_GAMMA]);
     double contrast_val = (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_CONTRAST]);
     double gamma_exp = zvp_cal_pow(2.0, -gamma_val * 0.015);
@@ -272,20 +409,25 @@ void zvp_cal_build_payload(const zvp_cal_hw_payload_t *factory_base,
 
     for (uint32_t hw_ch = 0u; hw_ch < 3u; hw_ch++) {
         for (uint32_t i = 0u; i < ZVP_CAL_LUT_POINTS; i++) {
-            double x = (double)(base.lut_ch[hw_ch][i] & ZVP_CAL_LUT_MAX_VAL) / (double)ZVP_CAL_LUT_MAX_VAL;
-            x = clamp01(x);
+            double u = (double)i / (double)(ZVP_CAL_LUT_POINTS - 1u);
+            if (mon_active) {
+                u = eval_monitor_1d(monitor_lut, u);
+            }
+            double x = sample_base_lut_linear(base.lut_ch[hw_ch], u);
+            double y = x;
+            if (!all_zero) {
+                /* 保持绝对黑位与最大白位连续的同时施加 Gamma */
+                y = zvp_cal_pow(x, gamma_exp);
 
-            /* 保持绝对黑位与最大白位连续的同时施加 Gamma */
-            double y = zvp_cal_pow(x, gamma_exp);
-
-            /* 围绕 0.5 中灰的连续平滑反差曲线：y + k * (y - 0.5) * 4 * y * (1 - y) */
-            if (contrast_k >= 0.0) {
-                double s_term = 4.0 * y * (1.0 - y) * (y - 0.5);
-                y = y + contrast_k * s_term;
-            } else {
-                /* 负对比度平滑向 0.5 收敛 */
-                double blend = -contrast_val / 45.0; /* 最大约 0.67 柔和收敛 */
-                y = y * (1.0 - blend) + 0.5 * blend;
+                /* 围绕 0.5 中灰的连续平滑反差曲线：y + k * (y - 0.5) * 4 * y * (1 - y) */
+                if (contrast_k >= 0.0) {
+                    double s_term = 4.0 * y * (1.0 - y) * (y - 0.5);
+                    y = y + contrast_k * s_term;
+                } else {
+                    /* 负对比度平滑向 0.5 收敛 */
+                    double blend = -contrast_val / 45.0; /* 最大约 0.67 柔和收敛 */
+                    y = y * (1.0 - blend) + 0.5 * blend;
+                }
             }
 
             y = clamp01(y);
@@ -296,45 +438,63 @@ void zvp_cal_build_payload(const zvp_cal_hw_payload_t *factory_base,
         }
     }
 
-    /* --- 2. 构造逻辑 RGB 线性校色矩阵：Gain(Temp/Tint/RGB) * Saturation * OrigMtxA --- */
-    double temp = (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_TEMP]);
-    double tint = (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_TINT]);
-    double sat  = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_SAT]) * 0.025;
-    double gr   = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_GAIN_R]) * 0.012;
-    double gg   = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_GAIN_G]) * 0.012;
-    double gb   = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_GAIN_B]) * 0.012;
-
-    double w_r = gr * (1.0 + temp * 0.011 + tint * 0.004);
-    double w_g = gg * (1.0 - tint * 0.010);
-    double w_b = gb * (1.0 - temp * 0.011 + tint * 0.004);
-
-    if (w_r < 0.25) w_r = 0.25;
-    if (w_g < 0.25) w_g = 0.25;
-    if (w_b < 0.25) w_b = 0.25;
-
-    /* 当用户未独立大幅调高某色时，按人眼亮度权重保持色温/色调偏置后画面整体亮度恒定；
-     * 若显式调整 R/G/B 增益，保留增益与色温叠加后的相对比值并防止 Q2.9 溢出 [0.2, 1.85] */
-    double luma_norm = 0.299 * w_r + 0.587 * w_g + 0.114 * w_b;
-    double avg_gain = 0.299 * gr + 0.587 * gg + 0.114 * gb;
-    if (luma_norm > 0.01) {
-        double corr = avg_gain / luma_norm;
-        w_r *= corr;
-        w_g *= corr;
-        w_b *= corr;
-    }
-
-    static const double k_luma_w[3] = { 0.299, 0.587, 0.114 };
-    const double gains[3] = { w_r, w_g, w_b };
+    /* --- 2. 构造逻辑 RGB 线性校色矩阵：UserCal * MonitorGamut * OrigMtxA --- */
     double user_rgb[3][3];
-    for (uint32_t r = 0u; r < 3u; r++) {
-        for (uint32_t c = 0u; c < 3u; c++) {
-            double sat_term = (1.0 - sat) * k_luma_w[c] + ((r == c) ? sat : 0.0);
-            user_rgb[r][c] = gains[r] * sat_term;
+    if (all_zero) {
+        for (uint32_t r = 0u; r < 3u; r++) {
+            for (uint32_t c = 0u; c < 3u; c++) {
+                user_rgb[r][c] = (r == c) ? 1.0 : 0.0;
+            }
+        }
+    } else {
+        double temp = (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_TEMP]);
+        double tint = (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_TINT]);
+        double sat  = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_SAT]) * 0.025;
+        double gr   = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_GAIN_R]) * 0.012;
+        double gg   = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_GAIN_G]) * 0.012;
+        double gb   = 1.0 + (double)zvp_cal_clamp_param(p.vals[ZVP_CAL_PARAM_GAIN_B]) * 0.012;
+
+        double w_r = gr * (1.0 + temp * 0.011 + tint * 0.004);
+        double w_g = gg * (1.0 - tint * 0.010);
+        double w_b = gb * (1.0 - temp * 0.011 + tint * 0.004);
+
+        if (w_r < 0.25) w_r = 0.25;
+        if (w_g < 0.25) w_g = 0.25;
+        if (w_b < 0.25) w_b = 0.25;
+
+        double luma_norm = 0.299 * w_r + 0.587 * w_g + 0.114 * w_b;
+        double avg_gain = 0.299 * gr + 0.587 * gg + 0.114 * gb;
+        if (luma_norm > 0.01) {
+            double corr = avg_gain / luma_norm;
+            w_r *= corr;
+            w_g *= corr;
+            w_b *= corr;
+        }
+
+        static const double k_luma_w[3] = { 0.299, 0.587, 0.114 };
+        const double gains[3] = { w_r, w_g, w_b };
+        for (uint32_t r = 0u; r < 3u; r++) {
+            for (uint32_t c = 0u; c < 3u; c++) {
+                double sat_term = (1.0 - sat) * k_luma_w[c] + ((r == c) ? sat : 0.0);
+                user_rgb[r][c] = gains[r] * sat_term;
+            }
         }
     }
 
-    /* 经真机实测确认：VPH Matrix A 硬件 3x3 系数采用转置布局（行代表输入通道 c、列代表输出通道 r，
-     * 即 out[r] = sum_c mtx_a[c * 3 + r] * in[c]）。因此此处按 [k_hw_map[c] * 3 + k_hw_map[r]] 读写。 */
+    double mon_rgb[3][3];
+    get_monitor_gamut_matrix(mon_active ? monitor_lut : (uint8_t)ZVP_CAL_MON_OFF, mon_rgb);
+
+    double cal_x_mon[3][3];
+    for (uint32_t r = 0u; r < 3u; r++) {
+        for (uint32_t c = 0u; c < 3u; c++) {
+            double acc = 0.0;
+            for (uint32_t k = 0u; k < 3u; k++) {
+                acc += user_rgb[r][k] * mon_rgb[k][c];
+            }
+            cal_x_mon[r][c] = acc;
+        }
+    }
+
     static const uint32_t k_hw_map[3] = { ZVP_CAL_HW_CH_R, ZVP_CAL_HW_CH_G, ZVP_CAL_HW_CH_B };
     double orig_rgb[3][3];
     for (uint32_t r = 0u; r < 3u; r++) {
@@ -344,16 +504,23 @@ void zvp_cal_build_payload(const zvp_cal_hw_payload_t *factory_base,
         }
     }
 
-    /* out_rgb = user_rgb * orig_rgb，按硬件转置布局写入 [R, G, B] */
+    /* out_rgb = cal_x_mon * orig_rgb，按硬件转置布局写入 [R, G, B] */
     for (uint32_t r = 0u; r < 3u; r++) {
         for (uint32_t c = 0u; c < 3u; c++) {
             double acc = 0.0;
             for (uint32_t k = 0u; k < 3u; k++) {
-                acc += user_rgb[r][k] * orig_rgb[k][c];
+                acc += cal_x_mon[r][k] * orig_rgb[k][c];
             }
             out_payload->mtx_a[k_hw_map[c] * 3u + k_hw_map[r]] = pack_11bit_signed(acc);
         }
     }
+}
+
+void zvp_cal_build_payload(const zvp_cal_hw_payload_t *factory_base,
+                           const zvp_cal_params_t *params,
+                           zvp_cal_hw_payload_t *out_payload)
+{
+    zvp_cal_build_payload_ex(factory_base, params, true, ZVP_CAL_MON_OFF, out_payload);
 }
 
 typedef struct zvp_vph_src_pair {
@@ -505,7 +672,8 @@ static void sync_source_templates(zvp_color_cal_ctx_t *ctx, bool apply_cal)
         }
         zvp_cal_hw_payload_t pay;
         if (apply_cal) {
-            zvp_cal_build_payload(&ctx->src_factory[i], &ctx->params, &pay);
+            zvp_cal_build_payload_ex(&ctx->src_factory[i], &ctx->params,
+                                     ctx->enabled, ctx->monitor_lut, &pay);
         } else {
             pay = ctx->src_factory[i];
         }
@@ -650,21 +818,22 @@ static int apply_internal(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
     }
 
     sync_active_profile_to_ctx(ctx);
-    bool apply_cal = (ctx->enabled && !ctx->compare_original);
+    bool apply_vph = cal_is_active_vph(ctx);
+    bool mon_on = (ctx->monitor_lut > ZVP_CAL_MON_OFF && ctx->monitor_lut < ZVP_CAL_MON_COUNT);
 
     zvp_cal_hw_payload_t base_pay;
     resolve_active_base_payload(ctx, &base_pay);
 
     zvp_cal_hw_payload_t target;
-    if (apply_cal) {
-        zvp_cal_build_payload(&base_pay, &ctx->params, &target);
+    if (apply_vph) {
+        zvp_cal_build_payload_ex(&base_pay, &ctx->params, ctx->enabled, ctx->monitor_lut, &target);
     } else {
         target = base_pay;
     }
 
     int rc = write_slot0_and_trigger(&ctx->ops, &target);
     /* 先更新 Slot0 并触发脏标，再同步源模板，缩短与 VPH 主循环的竞态窗口 */
-    sync_source_templates(ctx, apply_cal);
+    sync_source_templates(ctx, apply_vph);
     ctx->last_apply_rc = rc;
     if (rc == 0) {
         ctx->applied_slot0 = target;
@@ -673,12 +842,21 @@ static int apply_internal(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
         ctx->settle_pending = true;
         ctx->settle_due_ms = (now_ms > 0u) ? (now_ms + ZVP_CAL_SETTLE_DELAY_MS) : 0u;
         const char *blbl = zvp_cal_bright_label(ctx->active_bright, true);
-        if (!ctx->enabled) {
+        if (!ctx->enabled && !mon_on) {
             snprintf(ctx->last_msg, sizeof(ctx->last_msg),
                      ZVP_TR("已关闭 [%s] · 还原出厂校色", "OFF [%s] · Factory cal", "Tắt [%s] · Màu gốc"), blbl);
         } else if (ctx->compare_original) {
             snprintf(ctx->last_msg, sizeof(ctx->last_msg),
-                     ZVP_TR("对比原色 [%s] · 出厂色彩", "Compare [%s] · Stock", "So sánh [%s] · Màu gốc"), blbl);
+                     ZVP_TR("对比原色 [%s] · 出厂/Log原貌", "Compare [%s] · Stock", "So sánh [%s] · Màu gốc"), blbl);
+        } else if (!ctx->enabled && mon_on) {
+            snprintf(ctx->last_msg, sizeof(ctx->last_msg),
+                     ZVP_TR("仅监看 [%s] · %s (零污染)", "Monitor [%s] · %s (Clean)", "Xem LUT [%s] · %s"),
+                     blbl, zvp_cal_monitor_label(ctx->monitor_lut, true));
+        } else if (mon_on) {
+            snprintf(ctx->last_msg, sizeof(ctx->last_msg),
+                     ZVP_TR("校色+%s [%s] · %s", "Cal+%s [%s] · %s", "Cân+%s [%s] · %s"),
+                     zvp_cal_monitor_label(ctx->monitor_lut, true),
+                     blbl, zvp_cal_get_preset(ctx->preset_idx)->name);
         } else {
             snprintf(ctx->last_msg, sizeof(ctx->last_msg),
                      ZVP_TR("已生效 [%s] · %s", "Active [%s] · %s", "Đang dùng [%s] · %s"),
@@ -711,6 +889,9 @@ static bool load_cfg_buffer(zvp_color_cal_ctx_t *ctx, const uint8_t *raw, size_t
         ctx->active_bright = (cfg->active_bright < ZVP_CAL_BRIGHT_COUNT)
                                  ? cfg->active_bright
                                  : (uint8_t)ZVP_CAL_BRIGHT_0;
+        ctx->monitor_lut = (cfg->monitor_lut < ZVP_CAL_MON_COUNT)
+                               ? cfg->monitor_lut
+                               : (uint8_t)ZVP_CAL_MON_OFF;
         for (uint32_t b = 0u; b < ZVP_CAL_BRIGHT_COUNT; b++) {
             ctx->profiles[b].preset_idx = (cfg->profiles[b].preset_idx < ZVP_CAL_PRESET_COUNT)
                                               ? cfg->profiles[b].preset_idx
@@ -797,7 +978,7 @@ int zvp_color_cal_boot_activate(zvp_color_cal_ctx_t *ctx)
     ctx->cfg_dirty = migrated_v1;
     ctx->cfg_dirty_ms = 0u;
 
-    if (ctx->enabled) {
+    if (ctx->enabled || (ctx->monitor_lut > ZVP_CAL_MON_OFF && ctx->monitor_lut < ZVP_CAL_MON_COUNT)) {
         return apply_internal(ctx, 0u);
     }
     snprintf(ctx->last_msg, sizeof(ctx->last_msg), "%s",
@@ -824,7 +1005,7 @@ int zvp_color_cal_set_enabled(zvp_color_cal_ctx_t *ctx, bool enable, bool persis
         return -EINVAL;
     }
     ctx->enabled = enable;
-    if (!enable) {
+    if (!enable && ctx->monitor_lut == ZVP_CAL_MON_OFF) {
         ctx->compare_original = false;
     }
     int rc = apply_internal(ctx, now_ms);
@@ -836,12 +1017,39 @@ int zvp_color_cal_set_enabled(zvp_color_cal_ctx_t *ctx, bool enable, bool persis
     return rc;
 }
 
+int zvp_color_cal_set_monitor_lut(zvp_color_cal_ctx_t *ctx, uint8_t mode, bool persist_cfg, uint64_t now_ms)
+{
+    if (!ctx || mode >= ZVP_CAL_MON_COUNT) {
+        return -EINVAL;
+    }
+    ctx->monitor_lut = mode;
+    ctx->compare_original = false;
+    int rc = apply_internal(ctx, now_ms);
+    if (persist_cfg) {
+        ctx->cfg_dirty = true;
+        ctx->cfg_dirty_ms = now_ms;
+        (void)zvp_color_cal_flush_cfg(ctx);
+    }
+    return rc;
+}
+
+int zvp_color_cal_cycle_monitor_lut(zvp_color_cal_ctx_t *ctx, int step, bool persist_cfg, uint64_t now_ms)
+{
+    if (!ctx) {
+        return -EINVAL;
+    }
+    int cnt = (int)ZVP_CAL_MON_COUNT;
+    int cur = (ctx->monitor_lut < ZVP_CAL_MON_COUNT) ? (int)ctx->monitor_lut : 0;
+    int next = ((cur + step) % cnt + cnt) % cnt;
+    return zvp_color_cal_set_monitor_lut(ctx, (uint8_t)next, persist_cfg, now_ms);
+}
+
 int zvp_color_cal_toggle_compare(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
 {
     if (!ctx) {
         return -EINVAL;
     }
-    if (!ctx->enabled) {
+    if (!ctx->enabled && ctx->monitor_lut == ZVP_CAL_MON_OFF) {
         /* 关闭状态下按“对比原色”直接开启校色方便即时对比 */
         ctx->enabled = true;
         ctx->compare_original = false;
@@ -934,7 +1142,7 @@ bool zvp_color_cal_sync_external_bright(zvp_color_cal_ctx_t *ctx, uint64_t now_m
     sync_active_profile_to_ctx(ctx);
     ctx->cfg_dirty = true;
     ctx->cfg_dirty_ms = now_ms;
-    if (ctx->enabled && !ctx->compare_original && ctx->factory_captured) {
+    if (cal_is_active_vph(ctx) && ctx->factory_captured) {
         if (apply_internal(ctx, now_ms) == 0) {
             ctx->reapply_count++;
         }
@@ -981,7 +1189,7 @@ int zvp_color_cal_verify_once(zvp_color_cal_ctx_t *ctx)
         return 0;
     }
     bool bright_switched = zvp_color_cal_sync_external_bright(ctx, ctx->cfg_dirty_ms);
-    if (!ctx->enabled || ctx->compare_original) {
+    if (!cal_is_active_vph(ctx)) {
         return 0;
     }
     if (bright_switched && ctx->has_applied) {
@@ -1017,7 +1225,7 @@ int zvp_color_cal_verify_once(zvp_color_cal_ctx_t *ctx)
     zvp_cal_hw_payload_t target;
     zvp_cal_hw_payload_t base_pay;
     resolve_active_base_payload(ctx, &base_pay);
-    zvp_cal_build_payload(&base_pay, &ctx->params, &target);
+    zvp_cal_build_payload_ex(&base_pay, &ctx->params, ctx->enabled, ctx->monitor_lut, &target);
     rc = write_slot0_and_trigger(&ctx->ops, &target);
     if (rc == 0) {
         ctx->applied_slot0 = target;
@@ -1038,7 +1246,7 @@ bool zvp_color_cal_needs_fast_tick(const zvp_color_cal_ctx_t *ctx)
     if (!ctx->has_hw_bright && ctx->ops.get_bright_level != NULL && ctx->bright_probe_tries < 20u) {
         return true;
     }
-    if (ctx->enabled && !ctx->compare_original && (!ctx->factory_captured || !ctx->has_applied)) {
+    if (cal_is_active_vph(ctx) && (!ctx->factory_captured || !ctx->has_applied)) {
         return true;
     }
     return false;
@@ -1066,8 +1274,7 @@ void zvp_color_cal_tick(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
     }
 
     bool need_hw_br = (!ctx->has_hw_bright && ctx->ops.get_bright_level != NULL && ctx->bright_probe_tries < 20u);
-    bool need_vph = (ctx->enabled && !ctx->compare_original &&
-                     (!ctx->factory_captured || !ctx->has_applied));
+    bool need_vph = (cal_is_active_vph(ctx) && (!ctx->factory_captured || !ctx->has_applied));
     /* 仅在开机早期 VPH/亮度模型尚未就绪时做有界按需补刷，就绪并固化后平时 0 轮询 */
     if (need_hw_br || need_vph) {
         if (ctx->last_retry_ms == 0u ||
@@ -1078,8 +1285,7 @@ void zvp_color_cal_tick(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
                 ctx->bright_probe_tries++;
                 (void)zvp_color_cal_sync_external_bright(ctx, now_ms);
             }
-            if (ctx->enabled && !ctx->compare_original &&
-                (!ctx->factory_captured || !ctx->has_applied)) {
+            if (cal_is_active_vph(ctx) && (!ctx->factory_captured || !ctx->has_applied)) {
                 if (apply_internal(ctx, now_ms) == 0) {
                     ctx->reapply_count++;
                 }
@@ -1105,6 +1311,7 @@ int zvp_color_cal_flush_cfg(zvp_color_cal_ctx_t *ctx)
     cfg.version = ZVP_CAL_CFG_VERSION;
     cfg.enabled = ctx->enabled ? 1u : 0u;
     cfg.active_bright = (ctx->active_bright < ZVP_CAL_BRIGHT_COUNT) ? ctx->active_bright : (uint8_t)ZVP_CAL_BRIGHT_0;
+    cfg.monitor_lut = (ctx->monitor_lut < ZVP_CAL_MON_COUNT) ? ctx->monitor_lut : (uint8_t)ZVP_CAL_MON_OFF;
     for (uint32_t b = 0u; b < ZVP_CAL_BRIGHT_COUNT; b++) {
         cfg.profiles[b].preset_idx = (ctx->profiles[b].preset_idx < ZVP_CAL_PRESET_COUNT)
                                          ? ctx->profiles[b].preset_idx
@@ -1123,6 +1330,7 @@ int zvp_color_cal_shutdown_reset(zvp_color_cal_ctx_t *ctx, bool delete_cfg)
         return -EINVAL;
     }
     ctx->enabled = false;
+    ctx->monitor_lut = ZVP_CAL_MON_OFF;
     ctx->compare_original = false;
     ctx->cfg_dirty = false;
     ctx->settle_pending = false;
