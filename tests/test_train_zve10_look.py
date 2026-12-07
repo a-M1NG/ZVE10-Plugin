@@ -221,17 +221,16 @@ def test_json_recipe_unicorn_hw_bank_consumption(tmp_path: Path) -> None:
     # 填充 SHM 头部 + bank 1
     shm_hdr = struct.pack("<5I", 0x5A50434C, 1, 1, 1, 1)  # magic, ver, active=1, bank=1, gen=1
     orig_cap = struct.pack("<7I", 0x64800101, *([0x64800101] * 6))
-    orig_live = struct.pack("<10I", *([0x64800101] * 10))
+    orig_live = struct.pack("<11I", *([0x64800101] * 11))
     orig_ec = struct.pack("<72I", 0x63EAB400, 0x63EAB24C, *([0] * 70))
     uc.mem_write(shm_vma, shm_hdr + orig_cap + orig_live + orig_ec)
 
-    # 根据 zvp_color_shm.h: header 到 banks[0] 前的精确偏移从 clang/zig 或 C 结构体总览计算
-    # 头部共 5*4(20) + 7*4(28) + 10*4(40) + 72*4(288) + 14*4(56) + 18+16+2+4+1+3(44) = 476 字节
-    # 为防止手算偏差，直接读 build-arm/zvp_color_memtool ELF 或用固定校验:
+    # 根据 zvp_color_shm.h:
+    # 头部共 5*4(20) + 7*4(28) + 11*4(44) + 72*4(288) + 14*4(56) + 18+16+2+4+1+3(44) = 480 字节
     bank_bytes = _pack_bank_from_recipe(recipe, generation=1)
     bank_size = len(bank_bytes)
     assert bank_size == (12 + 18 + 18 + 16 + 16 + 4 + 405 * 4 + 436 * 2 + 64)
-    banks_off = 476
+    banks_off = 480
     uc.mem_write(shm_vma + banks_off + bank_size, bank_bytes)
 
     # 构造 param2 -> coord_out (0x64810000) 且在 coord_out+0x50 填入标准 6500K 矩阵
@@ -635,3 +634,105 @@ def test_camera_anchored_dcp_samples_and_rbf_mapper() -> None:
     )
     actual_lab = trainer.srgb_to_lab_np(tgt_mix[-2 * n_anchor :: 2])
     assert float(np.mean(np.linalg.norm(expected_lab - actual_lab, axis=-1))) < 0.25
+
+
+def test_auto_cross_controlled_release_and_mono_guard() -> None:
+    """验证受控释放 8-Coef 交叉耦合项：彩色启用 (-16..+16) 而黑白单色自动禁用。"""
+    calib = json.loads(CALIB_JSON.read_text(encoding="utf-8"))
+    src, is_gray = trainer._generate_sample_palette()
+
+    # 1. 构造含暖青象限色偏的彩色目标（默认 auto_cross=True）
+    r, g, b = src[..., 0], src[..., 1], src[..., 2]
+    tgt_color = np.stack(
+        [
+            np.clip(r * 1.04 - 0.03 * np.maximum(b - r, 0.0), 0.0, 1.0),
+            np.clip(g * 1.01 + 0.02 * (r - b), 0.0, 1.0),
+            np.clip(b * 0.94 + 0.04 * np.maximum(r - g, 0.0), 0.0, 1.0),
+        ],
+        axis=-1,
+    ).astype(np.float32)
+
+    recipe_c, _ = trainer.train_look(
+        src_np=src,
+        tgt_np=tgt_color,
+        is_gray_np=is_gray,
+        calib_data=calib,
+        name="AutoCrossColor",
+        source_meta={"type": "unit_test"},
+        steps_stage1=80,
+        steps_stage2_coef=80,
+        steps_stage2_joint=100,
+    )
+    mc = recipe_c["metrics"]
+    assert mc["effective_max_cross"] == 16
+    assert mc["hardware_bounds_ok"] is True
+    assert mc["quantized_mean_delta_e76"] < 2.5
+    assert all(-16 <= v <= 16 for v in recipe_c["photo"]["coef8"][:4])
+    assert all(-16 <= v <= 16 for v in recipe_c["live"]["coef8"][:4])
+
+    # 2. 单色黑白目标（即使 auto_cross=True 也应自动关停交叉耦合防止灰轴污染）
+    lum = (0.299 * r + 0.587 * g + 0.114 * b).astype(np.float32)
+    tgt_mono = np.stack([lum, lum, lum], axis=-1)
+    recipe_m, _ = trainer.train_look(
+        src_np=src,
+        tgt_np=tgt_mono,
+        is_gray_np=is_gray,
+        calib_data=calib,
+        name="AutoCrossMono",
+        source_meta={"type": "unit_test"},
+        steps_stage1=80,
+        steps_stage2_coef=60,
+        steps_stage2_joint=80,
+    )
+    mm = recipe_m["metrics"]
+    assert mm["effective_max_cross"] == 0
+    assert recipe_m["photo"]["coef8"][:4] == [0, 0, 0, 0]
+    assert recipe_m["live"]["coef8"][:4] == [0, 0, 0, 0]
+
+
+def test_adaptive_ec_exps_dp_and_pack_compat(tmp_path: Path) -> None:
+    """验证 EC_Gamma 9 段节点密度分组背包 DP 优化及与 pack_zplook 的二进制兼容性。"""
+    import pack_zplook as pz  # noqa: E402
+
+    calib = json.loads(CALIB_JSON.read_text(encoding="utf-8"))
+    sr = calib["stock_reference"]
+    seg_start = list(sr["ec_seg_start"])
+    seg_width = list(sr["ec_seg_width"])
+    stock_exps = list(sr["ec_sub1_exps"])
+
+    # 构造强暗部高曲率曲线（暗部先陡峭抬起后缓平，触发 DP 向暗部重新倾斜节点）
+    old_x = trainer.build_ec_x_coords(seg_start, seg_width, stock_exps)[1:]
+    x_norm = np.clip(old_x / max(float(old_x[-1]), 1.0), 0.0, 1.0)
+    y_curved = 65500.0 * (np.power(x_norm, 0.38) * 0.75 + x_norm * 0.25)
+    opt_exps, best_err, stock_err = trainer.optimize_ec_sub1_exps(seg_start, seg_width, stock_exps, y_curved)
+    assert len(opt_exps) == 9
+    assert all(1 <= e <= 5 for e in opt_exps)
+    assert opt_exps[8] >= 2
+    assert sum(1 << e for e in opt_exps) == 96
+    assert best_err <= stock_err
+
+    # 端到端带强暗部压高光提亮目标的 train_look + pack_zplook 校验
+    src, is_gray = trainer._generate_sample_palette()
+    tgt_film = np.clip(np.power(np.clip(src, 1e-4, 1.0), 0.75) * 0.92 + 0.04, 0.0, 1.0).astype(np.float32)
+    recipe, _ = trainer.train_look(
+        src_np=src,
+        tgt_np=tgt_film,
+        is_gray_np=is_gray,
+        calib_data=calib,
+        name="AdaptiveEC",
+        source_meta={"type": "unit_test"},
+        steps_stage1=100,
+        steps_stage2_coef=60,
+        steps_stage2_joint=100,
+        auto_ec_exps=True,
+    )
+    sub1_exps = recipe["ec_gamma"]["sub1_exps"]
+    assert len(sub1_exps) == 9 and sum(1 << e for e in sub1_exps) == 96
+    assert recipe["metrics"]["monotone_ok"] is True
+    assert recipe["metrics"]["hardware_bounds_ok"] is True
+    assert recipe["metrics"]["ec_sub1_exps_optimized"] == sub1_exps
+
+    json_path = tmp_path / "adaptive_ec.json"
+    json_path.write_text(json.dumps(recipe), encoding="utf-8")
+    blob = pz.pack_zplook_bundle([{"json": str(json_path), "id": "adaptive-ec", "name": "AdaptiveEC", "short": "AEC"}])
+    assert len(blob) == 24 + 2604 + 4

@@ -965,6 +965,148 @@ def build_ec_x_coords(seg_start: list[int], seg_width: list[int], exps: list[int
     return np.array(xs, dtype=np.float64)
 
 
+def _is_monochrome_targets(tgt_np: np.ndarray) -> bool:
+    """判断训练目标色块是否整体为黑白/单色风格（BT.601 Cb/Cr 标准差极小）。"""
+    rgb = np.clip(np.asarray(tgt_np, dtype=np.float64), 0.0, 1.0)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+    cr = 0.5 * r - 0.418688 * g - 0.081312 * b
+    return float(np.std(cb)) < 0.015 and float(np.std(cr)) < 0.015
+
+
+def _pchip_resample(x_old: np.ndarray, y_old: np.ndarray, x_eval: np.ndarray) -> np.ndarray:
+    """纯 NumPy 保单调分段三次 Hermite 插值 (Fritsch-Carlson PCHIP)，防止重采样产生过冲。"""
+    x = np.asarray(x_old, dtype=np.float64)
+    y = np.asarray(y_old, dtype=np.float64)
+    xe = np.clip(np.asarray(x_eval, dtype=np.float64), x[0], x[-1])
+    h = np.diff(x)
+    delta = np.diff(y) / np.maximum(h, 1e-12)
+    n = len(x)
+    d = np.zeros(n, dtype=np.float64)
+    for k in range(1, n - 1):
+        if delta[k - 1] * delta[k] > 0.0:
+            w1 = 2.0 * h[k] + h[k - 1]
+            w2 = h[k] + 2.0 * h[k - 1]
+            d[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k])
+    if n >= 3:
+        d0 = ((2.0 * h[0] + h[1]) * delta[0] - h[0] * delta[1]) / max(h[0] + h[1], 1e-12)
+        if d0 * delta[0] <= 0.0:
+            d0 = 0.0
+        elif abs(d0) > 3.0 * abs(delta[0]):
+            d0 = 3.0 * delta[0]
+        d[0] = d0
+        dn = ((2.0 * h[-1] + h[-2]) * delta[-1] - h[-1] * delta[-2]) / max(h[-1] + h[-2], 1e-12)
+        if dn * delta[-1] <= 0.0:
+            dn = 0.0
+        elif abs(dn) > 3.0 * abs(delta[-1]):
+            dn = 3.0 * delta[-1]
+        d[-1] = dn
+    elif n == 2:
+        d[0] = delta[0]
+        d[1] = delta[0]
+
+    idx = np.clip(np.searchsorted(x[1:-1], xe, side="right"), 0, n - 2)
+    hi = np.maximum(h[idx], 1e-12)
+    t = (xe - x[idx]) / hi
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    return h00 * y[idx] + h10 * hi * d[idx] + h01 * y[idx + 1] + h11 * hi * d[idx + 1]
+
+
+def optimize_ec_sub1_exps(
+    seg_start: list[int],
+    seg_width: list[int],
+    old_exps: list[int],
+    y96_stage1: np.ndarray,
+    x_samples: np.ndarray | None = None,
+) -> tuple[list[int], float, float]:
+    """用 9 段分组背包 DP 全局求解 sum(1<<e_s)==96 的最优 EC_Gamma 节点指数分配。"""
+    old_x = build_ec_x_coords(seg_start, seg_width, old_exps)
+    old_y = np.concatenate([[0.0], np.asarray(y96_stage1, dtype=np.float64)])
+    # 保单调处理参考曲线
+    for k in range(1, len(old_y)):
+        if old_y[k] < old_y[k - 1]:
+            old_y[k] = old_y[k - 1]
+
+    x_flat = np.asarray(x_samples, dtype=np.float64).ravel() if x_samples is not None else None
+    n_tot_samples = max(len(x_flat), 1) if x_flat is not None else 1
+
+    seg_cands: list[list[int]] = []
+    seg_costs: list[dict[int, float]] = []
+
+    def _seg_cost(s: int, e: int) -> float:
+        x_lo = float(seg_start[s])
+        x_hi = float(seg_start[s] + seg_width[s])
+        dense_x = np.linspace(x_lo, x_hi, 33, dtype=np.float64)
+        dense_y = _pchip_resample(old_x, old_y, dense_x)
+        dy_span = max(float(dense_y[-1] - dense_y[0]) / 65500.0, 0.02)
+        ns = 1 << e
+        kx = np.linspace(x_lo, x_hi, ns + 1, dtype=np.float64)
+        ky = _pchip_resample(old_x, old_y, kx)
+        approx_dense = np.interp(dense_x, kx, ky)
+        mse_uni = float(np.mean(((approx_dense - dense_y) / 65500.0) ** 2))
+        if x_flat is not None:
+            if s == 0:
+                mask = (x_flat >= x_lo) & (x_flat <= x_hi)
+            else:
+                mask = (x_flat > x_lo) & (x_flat <= x_hi)
+            pts = x_flat[mask]
+            if len(pts) >= 8:
+                ref_pts = _pchip_resample(old_x, old_y, pts)
+                app_pts = np.interp(pts, kx, ky)
+                real_sse = float(np.sum(((app_pts - ref_pts) / 65500.0) ** 2)) / float(n_tot_samples)
+                return real_sse + 0.15 * dy_span * mse_uni
+        return dy_span * mse_uni
+
+    for s in range(9):
+        cands_s = [1, 2, 3, 4, 5] if seg_width[s] < 2048 else [2, 3, 4, 5]
+        seg_cands.append(cands_s)
+        seg_costs.append({e: _seg_cost(s, e) for e in cands_s})
+
+    def _eval_exps(exps_vec: list[int]) -> float:
+        tot = 0.0
+        for s in range(9):
+            e = int(exps_vec[s])
+            tot += seg_costs[s][e] if e in seg_costs[s] else _seg_cost(s, e)
+        return tot
+
+    # 9x97 分组背包 DP 精确搜索
+    inf = 1e30
+    dp = [[inf] * 97 for _ in range(10)]
+    choice = [[-1] * 97 for _ in range(10)]
+    dp[0][0] = 0.0
+    for s in range(9):
+        for cap in range(97):
+            if dp[s][cap] >= inf * 0.5:
+                continue
+            for e in seg_cands[s]:
+                w = 1 << e
+                if cap + w <= 96:
+                    cand = dp[s][cap] + seg_costs[s][e]
+                    if cand < dp[s + 1][cap + w]:
+                        dp[s + 1][cap + w] = cand
+                        choice[s + 1][cap + w] = e
+
+    stock_err = _eval_exps(old_exps)
+    if dp[9][96] >= inf * 0.5:
+        return list(old_exps), stock_err, stock_err
+
+    best_exps = [0] * 9
+    rem = 96
+    for s in range(8, -1, -1):
+        e = choice[s + 1][rem]
+        best_exps[s] = e
+        rem -= 1 << e
+    best_err = dp[9][96]
+    if stock_err <= 1e-12 or best_err >= 0.92 * stock_err:
+        return list(old_exps), stock_err, stock_err
+    return best_exps, best_err, stock_err
+
+
 class BionzLookForwardModel(nn.Module):
     """基于真机 9 组标定数据固化的 ZV-E10 四通道可微物理模拟模型。"""
 
@@ -982,6 +1124,7 @@ class BionzLookForwardModel(nn.Module):
 
         x1 = build_ec_x_coords(sr["ec_seg_start"], sr["ec_seg_width"], self.ec_sub1_exps)
         y1_stock = np.array([0.0] + list(sr["ec_sub1_y96"]), dtype=np.float64)
+        self.register_buffer("ec_x1_stock", torch.tensor(x1, dtype=torch.float32))
         self.register_buffer("ec_x1", torch.tensor(x1, dtype=torch.float32))
         self.register_buffer("ec_y1_stock", torch.tensor(y1_stock, dtype=torch.float32))
 
@@ -1111,9 +1254,34 @@ class BionzLookForwardModel(nn.Module):
             axis=-1,
         )
         rgb_ec = np.clip(rgb_ec, 0.0, 255.0)
-        x1 = self.ec_x1.cpu().numpy()
+        x1 = self.ec_x1_stock.cpu().numpy()
         y1 = self.ec_y1_stock.cpu().numpy()
         return np.interp(rgb_ec / 255.0 * 65500.0, y1, x1).astype(np.float32)
+
+    @torch.no_grad()
+    def set_ec_sub1_exps(self, new_exps: list[int]) -> None:
+        """切换 sub1 9 段节点指数分配并无损重采样当前 ec_y96 影子参数。"""
+        exps = [int(e) for e in new_exps]
+        if len(exps) != 9 or any(e < 0 or e > 6 for e in exps) or sum(1 << e for e in exps) != 96:
+            raise ValueError(f"非法 EC_Gamma exps: {new_exps}")
+        if exps == self.ec_sub1_exps:
+            return
+        old_x = self.ec_x1.cpu().numpy().astype(np.float64)
+        old_y = np.concatenate([[0.0], self.ec_y96.detach().cpu().numpy().astype(np.float64)])
+        for i in range(1, len(old_y)):
+            if old_y[i] < old_y[i - 1]:
+                old_y[i] = old_y[i - 1]
+        seg_start = [int(v) for v in self.seg_start.cpu().numpy().tolist()]
+        seg_width = [int(v) for v in self.seg_width.cpu().numpy().tolist()]
+        new_x = build_ec_x_coords(seg_start, seg_width, exps)
+        new_y96 = _pchip_resample(old_x, old_y, new_x[1:])
+        new_y96 = np.clip(new_y96, 0.0, 65500.0)
+        for i in range(1, 96):
+            if new_y96[i] < new_y96[i - 1]:
+                new_y96[i] = new_y96[i - 1]
+        self.ec_sub1_exps = exps
+        self.ec_x1.copy_(torch.tensor(new_x, dtype=self.ec_x1.dtype, device=self.ec_x1.device))
+        self.ec_y96.data.copy_(torch.tensor(new_y96, dtype=self.ec_y96.dtype, device=self.ec_y96.device))
 
     def _quantized_params(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         mat_q = ste_round_clamp(self.mat_q10, -4096.0, 4096.0)
@@ -1247,6 +1415,7 @@ def compute_loss(
     lut_lap_w: float = 0.008,
     lut_norm_w: float = 0.025,
     mat_off_w: float = 6.0,
+    max_cross_eff: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     lab_p = torch_srgb_to_lab(pred_01)
     lab_t = torch_srgb_to_lab(tgt_01)
@@ -1283,7 +1452,14 @@ def compute_loss(
     loss_reg = loss_mat_bal + loss_mat_sum + loss_mat_off
     if use_coef8:
         coef_q = aux["coef_q"]
-        loss_reg = loss_reg + torch.mean((coef_q[:4] / 64.0) ** 2) * 0.02
+        if max_cross_eff > 0.0:
+            c_cross = coef_q[:4]
+            # 对受控释放的交叉耦合项施加幅度约束与相对象限连续性正则，避免 Cb=0/Cr=0 轴折痕
+            loss_reg = loss_reg + torch.mean((c_cross / 16.0) ** 2) * 0.08
+            sym_term = ((c_cross[0] - c_cross[2]) ** 2 + (c_cross[1] - c_cross[3]) ** 2) / (16.0 ** 2)
+            loss_reg = loss_reg + sym_term * 0.06
+        else:
+            loss_reg = loss_reg + torch.mean((coef_q[:4] / 64.0) ** 2) * 0.02
         if stock_coef8 is not None:
             loss_reg = loss_reg + torch.mean(((coef_q[4:] - stock_coef8[4:]) / 64.0) ** 2) * 0.02
     if use_lut3d:
@@ -1305,20 +1481,26 @@ def compute_loss(
     return total, stats
 
 
-def enforce_monotone_sub0_sub1(ec_sub1_y: np.ndarray, calib_data: dict[str, Any]) -> tuple[list[int], list[int]]:
+def enforce_monotone_sub0_sub1(
+    ec_sub1_y: np.ndarray,
+    calib_data: dict[str, Any],
+    sub1_exps: list[int] | None = None,
+) -> tuple[list[int], list[int]]:
     """确保导出的 96 节点整数严格单调增 [0..65500]，并基于增量比例同步派生 sub0_y96。"""
     y1 = np.clip(np.round(ec_sub1_y), 0, 65500).astype(np.int64)
     for i in range(1, 96):
         if y1[i] < y1[i - 1]:
             y1[i] = y1[i - 1]
 
-    # 按原厂 sub0 / sub1 在 x 坐标的相对比例推导兼容 sub0（保证两个硬件表均严格合法递增）
+    # 按原厂 sub0 / sub1 在 x 坐标的相对比例推导兼容 sub0（支持自定义 sub1_exps 重分布后仍严格对齐）
     sr = calib_data["stock_reference"]
-    x1 = build_ec_x_coords(sr["ec_seg_start"], sr["ec_seg_width"], sr["ec_sub1_exps"])[1:]
+    eff_exps = list(sub1_exps) if sub1_exps is not None else list(sr["ec_sub1_exps"])
+    x1_opt = build_ec_x_coords(sr["ec_seg_start"], sr["ec_seg_width"], eff_exps)[1:]
+    x1_stock = build_ec_x_coords(sr["ec_seg_start"], sr["ec_seg_width"], sr["ec_sub1_exps"])[1:]
     x0 = build_ec_x_coords(sr["ec_seg_start"], sr["ec_seg_width"], sr["ec_sub0_exps"])[1:]
-    y1_stock = np.maximum(np.array(sr["ec_sub1_y96"], dtype=np.float64), 1.0)
+    y1_stock = np.maximum(np.interp(x1_opt, x1_stock, np.array(sr["ec_sub1_y96"], dtype=np.float64)), 1.0)
     y0_stock = np.array(sr["ec_sub0_y96"], dtype=np.float64)
-    ratio = np.interp(x0, x1, y1.astype(np.float64) / y1_stock)
+    ratio = np.interp(x0, x1_opt, y1.astype(np.float64) / y1_stock)
     y0 = np.clip(np.round(y0_stock * ratio), 0, 65500).astype(np.int64)
     for i in range(1, 96):
         if y0[i] < y0[i - 1]:
@@ -1366,7 +1548,9 @@ def train_look(
     steps_stage2_joint: int = 600,
     preserve_gray: float = 0.08,
     matrix_mul: bool = True,
-    max_cross: int = 0,
+    max_cross: int = -1,
+    auto_cross: bool = True,
+    auto_ec_exps: bool = True,
     strip_stock_lut: bool = False,
     sample_weights_np: np.ndarray | None = None,
     skin_weight: float = 2.0,
@@ -1374,12 +1558,23 @@ def train_look(
     lut_norm_w: float = 0.025,
     mat_off_w: float = 6.0,
 ) -> tuple[dict[str, Any], np.ndarray]:
-    if not (0 <= int(max_cross) <= 127):
-        raise ValueError(f"max_cross 必须在 [0, 127] 内，实际收到: {max_cross}")
-    max_cross_val = int(max_cross)
+    if int(max_cross) < 0:
+        near_identity = float(np.mean(np.abs(np.asarray(tgt_np, dtype=np.float64) - np.asarray(src_np, dtype=np.float64)))) < 0.015
+        if auto_cross and not near_identity and not _is_monochrome_targets(tgt_np):
+            max_cross_val = 16
+        else:
+            max_cross_val = 0
+    else:
+        if int(max_cross) > 127:
+            raise ValueError(f"max_cross 必须在 [-1, 127] 内，实际收到: {max_cross}")
+        max_cross_val = int(max_cross)
 
     torch.manual_seed(42)
     model = BionzLookForwardModel(calib_data, max_cross=float(max_cross_val), matrix_mul=matrix_mul)
+    if int(max_cross) < 0:
+        # 自动受控模式从零交叉偏色出发，由 Stage 2a 仅按目标色偏需要逐步打开，防止原厂默认 -30/-45/-107 截断残留
+        with torch.no_grad():
+            model.coef8[:4].zero_()
 
     x_in_np = model.srgb_to_pre_ec_linear(src_np, strip_stock_lut=strip_stock_lut)
     x_in = torch.from_numpy(x_in_np)
@@ -1396,6 +1591,7 @@ def train_look(
         "lut_lap_w": lut_lap_w,
         "lut_norm_w": lut_norm_w,
         "mat_off_w": mat_off_w,
+        "max_cross_eff": float(max_cross_val),
     }
 
     # ---------- Stage 1: 全局 Matrix + 96-knot EC_Gamma (保持原厂 Coef8 饱和基准) ----------
@@ -1411,154 +1607,201 @@ def train_look(
         opt1.step()
         sch1.step()
 
-    # ---------- Stage 2a: 解冻 8-Coef 拟合色度半轴与交叉耦合 ----------
-    model.coef8.requires_grad_(True)
-    opt2a = torch.optim.Adam(
-        [
-            {"params": [model.coef8], "lr": 1.2},
-            {"params": [model.mat_q10], "lr": 3.0},
-            {"params": [model.ec_y96], "lr": 12.0},
-        ]
-    )
-    for _ in range(steps_stage2_coef):
-        opt2a.zero_grad()
-        pred, aux = model(x_in, use_coef8=True, use_lut3d=False)
-        loss, _ = compute_loss(pred, tgt_t, gray_t, aux, True, False, **loss_kw)
-        loss.backward()
-        opt2a.step()
+    # ---------- Stage 2 + 整型真值导出闭环辅助（支持候选 exps 无退步择优） ----------
+    def _run_stage2_and_export() -> tuple[dict[str, Any], np.ndarray]:
+        model.coef8.requires_grad_(True)
+        model.lut3d_delta.requires_grad_(False)
+        opt2a = torch.optim.Adam(
+            [
+                {"params": [model.coef8], "lr": 1.2},
+                {"params": [model.mat_q10], "lr": 3.0},
+                {"params": [model.ec_y96], "lr": 12.0},
+            ]
+        )
+        for _ in range(steps_stage2_coef):
+            opt2a.zero_grad()
+            pred, aux = model(x_in, use_coef8=True, use_lut3d=False)
+            loss, _ = compute_loss(pred, tgt_t, gray_t, aux, True, False, **loss_kw)
+            loss.backward()
+            opt2a.step()
+            with torch.no_grad():
+                model.coef8[:4].clamp_(-float(max_cross_val), float(max_cross_val))
+
+        model.lut3d_delta.requires_grad_(True)
+        opt2b = torch.optim.Adam(
+            [
+                {"params": [model.lut3d_delta], "lr": 0.45},
+                {"params": [model.coef8], "lr": 0.35},
+                {"params": [model.mat_q10], "lr": 1.5},
+                {"params": [model.ec_y96], "lr": 6.0},
+            ]
+        )
+        sch2b = torch.optim.lr_scheduler.CosineAnnealingLR(opt2b, T_max=max(1, steps_stage2_joint), eta_min=0.05)
+        for _ in range(steps_stage2_joint):
+            opt2b.zero_grad()
+            pred, aux = model(x_in, use_coef8=True, use_lut3d=True)
+            loss, _ = compute_loss(pred, tgt_t, gray_t, aux, True, True, **loss_kw)
+            loss.backward()
+            opt2b.step()
+            sch2b.step()
+            with torch.no_grad():
+                model.coef8[:4].clamp_(-float(max_cross_val), float(max_cross_val))
+
         with torch.no_grad():
-            model.coef8[:4].clamp_(-float(max_cross_val), float(max_cross_val))
+            pred_qat, aux = model(x_in, use_coef8=True, use_lut3d=True)
+            qat_metrics = compute_delta_e_metrics(pred_qat, tgt_t)
+            qat_de = qat_metrics["de76_mean"]
+            qat_de00 = qat_metrics["de00_mean"]
+            photo_mat = [int(round(v)) for v in torch.clamp(aux["mat_q"], -4096, 4096).cpu().numpy().ravel()]
+            photo_coef = [int(round(v)) for v in aux["coef_q"].cpu().numpy().ravel()]
+            y0_list, y1_list = enforce_monotone_sub0_sub1(
+                aux["ec_q"].cpu().numpy(), calib_data, sub1_exps=model.ec_sub1_exps
+            )
+            lut_grid = np.clip(np.round(aux["lut_q"].cpu().numpy()), -64, 63).astype(np.int64)
 
-    # ---------- Stage 2b: 解冻 5x9x9 3D LUT 并全通道 QAT 联合精调 ----------
-    model.lut3d_delta.requires_grad_(True)
-    opt2b = torch.optim.Adam(
-        [
-            {"params": [model.lut3d_delta], "lr": 0.45},
-            {"params": [model.coef8], "lr": 0.35},
-            {"params": [model.mat_q10], "lr": 1.5},
-            {"params": [model.ec_y96], "lr": 6.0},
-        ]
-    )
-    sch2b = torch.optim.lr_scheduler.CosineAnnealingLR(opt2b, T_max=max(1, steps_stage2_joint), eta_min=0.05)
-    for _ in range(steps_stage2_joint):
-        opt2b.zero_grad()
-        pred, aux = model(x_in, use_coef8=True, use_lut3d=True)
-        loss, _ = compute_loss(pred, tgt_t, gray_t, aux, True, True, **loss_kw)
-        loss.backward()
-        opt2b.step()
-        sch2b.step()
+            model.mat_q10.copy_(torch.tensor(photo_mat, dtype=torch.float32).view(3, 3))
+            model.ec_y96.copy_(torch.tensor(y1_list, dtype=torch.float32))
+            model.coef8.copy_(torch.tensor(photo_coef, dtype=torch.float32))
+            model.lut3d_delta.copy_(torch.tensor(lut_grid, dtype=torch.float32))
+            pred_int, _ = model(x_in, use_coef8=True, use_lut3d=True)
+            int_metrics = compute_delta_e_metrics(pred_int, tgt_t)
+            quant_de = int_metrics["de76_mean"]
+            quant_de00 = int_metrics["de00_mean"]
+            lab_int = torch_srgb_to_lab(pred_int)
+            lab_tgt = torch_srgb_to_lab(tgt_t)
+            gray_max_chroma = (
+                float(torch.max(torch.sqrt(torch.sum((lab_int[gray_t, 1:] - lab_tgt[gray_t, 1:]) ** 2, dim=-1) + 1e-6)).item())
+                if torch.any(gray_t)
+                else 0.0
+            )
+
+        perm = model.lut3d_perm
+        hw_words = [0] * 405
+        grid_deltas: list[list[int]] = []
+        for iy in range(5):
+            for icb in range(9):
+                for icr in range(9):
+                    idx = iy * 81 + icb * 9 + icr
+                    dy, dcb, dcr = int(lut_grid[iy, icb, icr, 0]), int(lut_grid[iy, icb, icr, 1]), int(lut_grid[iy, icb, icr, 2])
+                    grid_deltas.append([dy, dcb, dcr])
+                    hw_words[perm[idx]] = pack_lut_word(dy, dcb, dcr)
+
+        live_coef = list(photo_coef) if _is_monochrome_mat3x3(photo_mat) else blend_live_coef(photo_coef, model.stock_coef8, 0.95)
+        for i in range(4):
+            live_coef[i] = max(-max_cross_val, min(max_cross_val, int(live_coef[i])))
+
+        sr = calib_data["stock_reference"]
+        recipe = {
+            "schema_version": 1,
+            "format": "zvp-color-look-v1",
+            "license": "GPL-3.0-or-later",
+            "name": name,
+            "source": source_meta,
+            "channels": {
+                "matrix": True,
+                "coef8": True,
+                "gamma96": True,
+                "lut3d": True,
+            },
+            "flags": {
+                "matrix_mul": bool(matrix_mul),
+                "force_lut_write": False,
+                "strip_stock_lut": bool(strip_stock_lut),
+            },
+            "photo": {
+                "mat3x3": photo_mat,
+                "coef8": photo_coef,
+            },
+            "live": {
+                "mat3x3": blend_live_matrix(photo_mat, 0.90),
+                "coef8": live_coef,
+            },
+            "ec_gamma": {
+                "active_subtable": "sub1",
+                "sub0_y96": y0_list,
+                "sub1_y96": y1_list,
+                "sub0_exps": sr["ec_sub0_exps"],
+                "sub1_exps": list(model.ec_sub1_exps),
+            },
+            "lut3d": {
+                "dims": [5, 9, 9],
+                "blend_y": 32,
+                "blend_c": 32,
+                "mode_flag": 1,
+                "bypass_hi": 0,
+                "grid_deltas": grid_deltas,
+                "hw_words_permuted": hw_words,
+            },
+            "metrics": {
+                "qat_mean_delta_e76": round(qat_de, 4),
+                "quantized_mean_delta_e76": round(quant_de, 4),
+                "quant_drop_delta_e76": round(abs(quant_de - qat_de), 5),
+                "qat_mean_delta_e00": round(qat_de00, 4),
+                "quantized_mean_delta_e00": round(quant_de00, 4),
+                "quantized_median_delta_e00": round(int_metrics["de00_median"], 4),
+                "quantized_p95_delta_e00": round(int_metrics["de00_p95"], 4),
+                "quant_drop_delta_e00": round(abs(quant_de00 - qat_de00), 5),
+                "gray_max_chroma_diff": round(gray_max_chroma, 4),
+                "effective_max_cross": int(max_cross_val),
+                "coef8_cross_used": [int(v) for v in photo_coef[:4]],
+                "ec_sub1_exps_optimized": list(model.ec_sub1_exps),
+                "monotone_ok": all(y1_list[i] >= y1_list[i - 1] for i in range(1, 96)),
+                "hardware_bounds_ok": (
+                    all(-127 <= v <= 127 for v in photo_coef[:4])
+                    and all(-max_cross_val <= v <= max_cross_val for v in photo_coef[:4])
+                    and all(-127 <= v <= 127 for v in live_coef[:4])
+                    and all(-max_cross_val <= v <= max_cross_val for v in live_coef[:4])
+                    and all(0 <= v <= 255 for v in photo_coef[4:])
+                    and all(-64 <= v <= 63 for trip in grid_deltas for v in trip)
+                    and all(0 <= v <= 65500 for v in y1_list)
+                ),
+            },
+        }
+        return recipe, pred_int.cpu().numpy()
+
+    # 保存 Stage 1 状态快照：始终跑原厂 exps 基准，再闭环实测 DP 候选 exps 择优（严格零退步）
+    stock_exps = list(model.ec_sub1_exps)
+    s1_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    opt_exps = list(stock_exps)
+    if auto_ec_exps:
+        sr = calib_data["stock_reference"]
         with torch.no_grad():
-            model.coef8[:4].clamp_(-float(max_cross_val), float(max_cross_val))
-
-    # 浮点后量化对比与最终导出
-    with torch.no_grad():
-        pred_qat, aux = model(x_in, use_coef8=True, use_lut3d=True)
-        qat_metrics = compute_delta_e_metrics(pred_qat, tgt_t)
-        qat_de = qat_metrics["de76_mean"]
-        qat_de00 = qat_metrics["de00_mean"]
-        photo_mat = [int(round(v)) for v in torch.clamp(aux["mat_q"], -4096, 4096).cpu().numpy().ravel()]
-        photo_coef = [int(round(v)) for v in aux["coef_q"].cpu().numpy().ravel()]
-        y0_list, y1_list = enforce_monotone_sub0_sub1(aux["ec_q"].cpu().numpy(), calib_data)
-        lut_grid = np.clip(np.round(aux["lut_q"].cpu().numpy()), -64, 63).astype(np.int64)
-
-        # 用精确导出整数覆盖一次做最终硬核真值验证
-        model.mat_q10.copy_(torch.tensor(photo_mat, dtype=torch.float32).view(3, 3))
-        model.ec_y96.copy_(torch.tensor(y1_list, dtype=torch.float32))
-        model.coef8.copy_(torch.tensor(photo_coef, dtype=torch.float32))
-        model.lut3d_delta.copy_(torch.tensor(lut_grid, dtype=torch.float32))
-        pred_int, _ = model(x_in, use_coef8=True, use_lut3d=True)
-        int_metrics = compute_delta_e_metrics(pred_int, tgt_t)
-        quant_de = int_metrics["de76_mean"]
-        quant_de00 = int_metrics["de00_mean"]
-        lab_int = torch_srgb_to_lab(pred_int)
-        lab_tgt = torch_srgb_to_lab(tgt_t)
-        gray_max_chroma = (
-            float(torch.max(torch.sqrt(torch.sum((lab_int[gray_t, 1:] - lab_tgt[gray_t, 1:]) ** 2, dim=-1) + 1e-6)).item())
-            if torch.any(gray_t)
-            else 0.0
+            mat_q_s1 = ste_round_clamp(model.mat_q10, -4096.0, 4096.0)
+            m_cmd_s1 = mat_q_s1 / 1024.0
+            m_rel_s1 = m_cmd_s1 if model.matrix_mul else torch.matmul(m_cmd_s1, model.stock_mat_inv)
+            m_eff_s1 = torch.matmul(torch.matmul(model.t_mat, m_rel_s1), model.t_mat_inv)
+            x_s1_np = torch.clamp(x_in @ m_eff_s1.T, 0.0, float(model.ec_x1[-1].item())).cpu().numpy().ravel()
+        opt_exps, _, _ = optimize_ec_sub1_exps(
+            sr["ec_seg_start"],
+            sr["ec_seg_width"],
+            stock_exps,
+            model.ec_y96.detach().cpu().numpy(),
+            x_samples=x_s1_np,
         )
 
-    # 按固件 0x63ED54FE 预置换生成 uint32[405]
-    perm = model.lut3d_perm
-    hw_words = [0] * 405
-    grid_deltas: list[list[int]] = []
-    for iy in range(5):
-        for icb in range(9):
-            for icr in range(9):
-                idx = iy * 81 + icb * 9 + icr
-                dy, dcb, dcr = int(lut_grid[iy, icb, icr, 0]), int(lut_grid[iy, icb, icr, 1]), int(lut_grid[iy, icb, icr, 2])
-                grid_deltas.append([dy, dcb, dcr])
-                hw_words[perm[idx]] = pack_lut_word(dy, dcb, dcr)
+    torch.manual_seed(42)
+    best_recipe, best_pred = _run_stage2_and_export()
 
-    live_coef = list(photo_coef) if _is_monochrome_mat3x3(photo_mat) else blend_live_coef(photo_coef, model.stock_coef8, 0.95)
-    for i in range(4):
-        live_coef[i] = max(-max_cross_val, min(max_cross_val, int(live_coef[i])))
+    if auto_ec_exps and opt_exps != stock_exps:
+        model.load_state_dict(s1_state)
+        model.ec_sub1_exps = list(stock_exps)
+        model.set_ec_sub1_exps(opt_exps)
+        torch.manual_seed(42)
+        cand_recipe, cand_pred = _run_stage2_and_export()
 
-    sr = calib_data["stock_reference"]
-    recipe = {
-        "schema_version": 1,
-        "format": "zvp-color-look-v1",
-        "license": "GPL-3.0-or-later",
-        "name": name,
-        "source": source_meta,
-        "channels": {
-            "matrix": True,
-            "coef8": True,
-            "gamma96": True,
-            "lut3d": True,
-        },
-        "flags": {
-            "matrix_mul": bool(matrix_mul),
-            "force_lut_write": False,
-            "strip_stock_lut": bool(strip_stock_lut),
-        },
-        "photo": {
-            "mat3x3": photo_mat,
-            "coef8": photo_coef,
-        },
-        "live": {
-            "mat3x3": blend_live_matrix(photo_mat, 0.90),
-            "coef8": live_coef,
-        },
-        "ec_gamma": {
-            "active_subtable": "sub1",
-            "sub0_y96": y0_list,
-            "sub1_y96": y1_list,
-            "sub0_exps": sr["ec_sub0_exps"],
-            "sub1_exps": sr["ec_sub1_exps"],
-        },
-        "lut3d": {
-            "dims": [5, 9, 9],
-            "blend_y": 32,
-            "blend_c": 32,
-            "mode_flag": 1,
-            "bypass_hi": 0,
-            "grid_deltas": grid_deltas,
-            "hw_words_permuted": hw_words,
-        },
-        "metrics": {
-            "qat_mean_delta_e76": round(qat_de, 4),
-            "quantized_mean_delta_e76": round(quant_de, 4),
-            "quant_drop_delta_e76": round(abs(quant_de - qat_de), 5),
-            "qat_mean_delta_e00": round(qat_de00, 4),
-            "quantized_mean_delta_e00": round(quant_de00, 4),
-            "quantized_median_delta_e00": round(int_metrics["de00_median"], 4),
-            "quantized_p95_delta_e00": round(int_metrics["de00_p95"], 4),
-            "quant_drop_delta_e00": round(abs(quant_de00 - qat_de00), 5),
-            "gray_max_chroma_diff": round(gray_max_chroma, 4),
-            "monotone_ok": all(y1_list[i] >= y1_list[i - 1] for i in range(1, 96)),
-            "hardware_bounds_ok": (
-                all(-127 <= v <= 127 for v in photo_coef[:4])
-                and all(-max_cross_val <= v <= max_cross_val for v in photo_coef[:4])
-                and all(-127 <= v <= 127 for v in live_coef[:4])
-                and all(-max_cross_val <= v <= max_cross_val for v in live_coef[:4])
-                and all(0 <= v <= 255 for v in photo_coef[4:])
-                and all(-64 <= v <= 63 for trip in grid_deltas for v in trip)
-                and all(0 <= v <= 65500 for v in y1_list)
-            ),
-        },
-    }
-    return recipe, pred_int.cpu().numpy()
+        ms = best_recipe["metrics"]
+        mc = cand_recipe["metrics"]
+        score_stock = ms["quantized_mean_delta_e00"] + 0.15 * ms["quantized_p95_delta_e00"]
+        score_cand = mc["quantized_mean_delta_e00"] + 0.15 * mc["quantized_p95_delta_e00"]
+        if (
+            mc["monotone_ok"]
+            and mc["hardware_bounds_ok"]
+            and mc["quantized_mean_delta_e00"] <= ms["quantized_mean_delta_e00"]
+            and score_cand < score_stock
+        ):
+            best_recipe, best_pred = cand_recipe, cand_pred
+
+    return best_recipe, best_pred
 
 
 def render_preview_comparison(src_np: np.ndarray, tgt_np: np.ndarray, pred_np: np.ndarray, out_png: Path) -> None:
@@ -1611,7 +1854,21 @@ def main() -> int:
     parser.add_argument("--anchor-arw", type=Path, default=None, help="同场基准 .ARW 路径（与 --anchor-shot-json 配套使用）")
     parser.add_argument("--anchor-ev", type=float, default=None, help="真机锚点对齐 --base-dcp 的全局 EV（默认自动扫描最优）")
     parser.add_argument("--anchor-repeat", type=int, default=3, help="真机锚点在混合样本中的重复权重次数（默认 3）")
-    parser.add_argument("--max-cross", type=int, default=0, help="8-Coef 交叉耦合项 coef8[0..3] 允许最大幅值（0..127，默认 0 关闭交叉偏色风险）")
+    parser.add_argument("--max-cross", type=int, default=-1, help="8-Coef 交叉耦合项 coef8[0..3] 允许最大幅值（-1 自动受控释放=彩色16/单色0；0..127 手动固定）")
+    parser.add_argument(
+        "--auto-cross",
+        dest="auto_cross",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="当 --max-cross<0 时自动对彩色滤镜受控释放 8-Coef 交叉耦合（单色自动禁用，默认开启）",
+    )
+    parser.add_argument(
+        "--auto-ec-exps",
+        dest="auto_ec_exps",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stage 1 后按曲线曲率自适应优化 EC_Gamma 9 段节点密度 exps[9]（默认开启）",
+    )
     parser.add_argument("--no-matrix-mul", action="store_true", help="关闭 MATRIX_MUL 保留 AWB 标志（默认开启）")
     parser.add_argument(
         "--strip-stock-lut",
@@ -1695,6 +1952,8 @@ def main() -> int:
         preserve_gray=args.preserve_gray,
         matrix_mul=not args.no_matrix_mul,
         max_cross=args.max_cross,
+        auto_cross=args.auto_cross,
+        auto_ec_exps=args.auto_ec_exps,
         strip_stock_lut=strip_stock_lut,
         skin_weight=args.skin_weight,
         lut_lap_w=args.lut_lap_w,
