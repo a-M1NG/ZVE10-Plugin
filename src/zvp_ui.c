@@ -2111,17 +2111,17 @@ static void hires_sync_modal_popup(zvp_ui_t *ui, const zvp_runtime_t *rt, const 
         } else if (pick_mode == ZVP_HIRES_MODE_COUNT) {
             set_label_if_changed(ui->lbl_hires_modal_hint,
                                  ZVP_TR("当前组合未支持，请切换选项 (注: 10bit 仅配 422)",
-                                        "Unsupported combo (10bit requires 422)", "Tổ hợp chưa hỗ trợ"));
+                                        "Unsupported combo (10bit requires 422)", "Tổ hợp chưa hỗ trợ. 10-bit cần 4:2:2."));
         } else {
             char hint[144];
             const char *pb = (ui->hires_pick_fmt == 1u)
-                ? ZVP_TR("支持机内回放", "In-cam playback OK", "Phát trên máy OK")
-                : ZVP_TR("需导出电脑回放", "PC playback only", "Xem trên PC");
+                ? ZVP_TR("支持机内回放", "In-cam playback OK", "Xem lại trên máy ảnh")
+                : ZVP_TR("需导出电脑回放", "PC playback only", "Chỉ xem trên máy tính");
             if (res == 2u) {
                 snprintf(hint, sizeof(hint),
                          cur_active_match
                              ? ZVP_TR("已生效: 合并 %s %s %s %s · %s", "Active: Bin %s %s %s %s · %s", "Bật: Gộp %s %s %s %s · %s")
-                             : ZVP_TR("合并: %s %s %s %s (%s) · 自动切HD", "Bin: %s %s %s %s (%s) · Auto HD", "Gộp: %s %s %s %s (%s) · HD"),
+                             : ZVP_TR("合并: %s %s %s %s (%s) · 自动切HD", "Bin: %s %s %s %s (%s) · Auto HD", "Gộp: %s %s %s %s (%s) · Tự chuyển HD"),
                          k_fps_base[ui->hires_pick_fps & 1u],
                          k_depth_base[ui->hires_pick_depth & 1u],
                          k_fmt_base[ui->hires_pick_fmt & 1u],
@@ -2131,7 +2131,7 @@ static void hires_sync_modal_popup(zvp_ui_t *ui, const zvp_runtime_t *rt, const 
                 snprintf(hint, sizeof(hint),
                          cur_active_match
                              ? ZVP_TR("已生效: %s %s %s %s · %s", "Active: %s %s %s %s · %s", "Đang bật: %s %s %s %s · %s")
-                             : ZVP_TR("预设: %s %s %s %s (%s) · 自动切4K", "Preset: %s %s %s %s (%s) · Auto 4K", "Chọn: %s %s %s %s (%s) · 4K"),
+                             : ZVP_TR("预设: %s %s %s %s (%s) · 自动切4K", "Preset: %s %s %s %s (%s) · Auto 4K", "Chọn: %s %s %s %s (%s) · Tự chuyển 4K"),
                          res == 0u ? "1080p" : "4K",
                          k_depth_base[ui->hires_pick_depth & 1u],
                          k_fmt_base[ui->hires_pick_fmt & 1u],
@@ -2146,7 +2146,7 @@ static void hires_sync_modal_popup(zvp_ui_t *ui, const zvp_runtime_t *rt, const 
 static const char *ui_movie_sync_tag(int32_t sync_rc)
 {
     if (sync_rc == -EBUSY) {
-        return ZVP_TR(" [录影中未切菜单]", " [Rec: menu locked]", " [Đang quay]");
+        return ZVP_TR(" [录影中未切菜单]", " [Rec: menu locked]", " [Đang quay: khóa menu]");
     }
     if (sync_rc < 0) {
         return ZVP_TR(" [菜单切换未就绪]", " [Menu sync err]", " [Lỗi đồng bộ]");
@@ -2173,7 +2173,7 @@ static void hires_sync_ui(zvp_ui_t *ui, const zvp_runtime_t *rt)
                              ZVP_TR("关闭增强 (恢复原厂 4K/1080p)", "OFF (Stock 4K/1080p)", "Tắt (4K/1080p gốc)"));
     }
     set_badge_checked(ui->hires_cat_badges[0], ui->hires_cat_badge_lbls[0], is_off,
-                      is_off ? ZVP_TR("已选", "ON", "Bật") : ZVP_TR("未选", "--", "--"));
+                      is_off ? ZVP_TR("已选", "ON", "Đã tắt") : ZVP_TR("未选", "--", "--"));
 
     /* Slot 1: 4.9K 超采 1080p */
     bool is_1080 = !bin_on && hires_on && (cur_res == 0u);
@@ -2188,7 +2188,7 @@ static void hires_sync_ui(zvp_ui_t *ui, const zvp_runtime_t *rt)
         }
     }
     set_badge_checked(ui->hires_cat_badges[1], ui->hires_cat_badge_lbls[1], is_1080,
-                      is_1080 ? ZVP_TR("已选", "ON", "Bật") : ZVP_TR("设置", "Set", "Chọn"));
+                      is_1080 ? ZVP_TR("已选", "ON", "Đã bật") : ZVP_TR("设置", "Set", "Chọn"));
 
     /* Slot 2: 4.9K 超采 4K */
     bool is_4k = !bin_on && hires_on && (cur_res == 1u);
@@ -2203,7 +2203,7 @@ static void hires_sync_ui(zvp_ui_t *ui, const zvp_runtime_t *rt)
         }
     }
     set_badge_checked(ui->hires_cat_badges[2], ui->hires_cat_badge_lbls[2], is_4k,
-                      is_4k ? ZVP_TR("已选", "ON", "Bật") : ZVP_TR("设置", "Set", "Chọn"));
+                      is_4k ? ZVP_TR("已选", "ON", "Đã bật") : ZVP_TR("设置", "Set", "Chọn"));
 
     /* Slot 3: 全幅 合并采样 1080p (Mode 10 1.00x 全宽 + 帧率/比特/422·420/码率) */
     if (ui->hires_cat_lbls[3]) {
@@ -2223,7 +2223,7 @@ static void hires_sync_ui(zvp_ui_t *ui, const zvp_runtime_t *rt)
         }
     }
     set_badge_checked(ui->hires_cat_badges[3], ui->hires_cat_badge_lbls[3], bin_on,
-                      bin_on ? ZVP_TR("已选", "ON", "Bật") : ZVP_TR("设置", "Set", "Chọn"));
+                      bin_on ? ZVP_TR("已选", "ON", "Đã bật") : ZVP_TR("设置", "Set", "Chọn"));
 
     if (ui->lbl_hires_status) {
         char hst[224];
@@ -2429,14 +2429,14 @@ static void hires_pick_param(zvp_runtime_t *rt, uint8_t group, uint8_t idx, cons
         if (res == 2u && rt->ui.hires_pick_depth == 0u && rt->ui.hires_pick_fmt == 1u) {
             rt->ui.hires_pick_fmt = 0u;
             auto_msg = ZVP_TR("10bit 自动切为 422 (硬件不支持 10bit 420)",
-                              "10bit auto-set 422 (10b 420 N/A)", "10bit tự chọn 422");
+                              "10bit auto-set 422 (10b 420 N/A)", "10-bit tự chọn 4:2:2 vì không hỗ trợ 4:2:0");
         }
     } else if (group == 1u) {
         rt->ui.hires_pick_fmt = idx & 1u;
         if (res == 2u && rt->ui.hires_pick_fmt == 1u && rt->ui.hires_pick_depth == 0u) {
             rt->ui.hires_pick_depth = 1u;
             auto_msg = ZVP_TR("420 自动切为 8bit (支持机内直接回放)",
-                              "420 auto-set 8bit (In-cam playback OK)", "420 tự chọn 8bit");
+                              "420 auto-set 8bit (In-cam playback OK)", "4:2:0 tự chọn 8-bit để xem lại trên máy ảnh");
         }
     } else if (group == 2u) {
         rt->ui.hires_pick_rate = (idx <= 3u) ? idx : 1u;
@@ -3391,7 +3391,7 @@ static void build_hires_modal(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_center(lbl_cls);
 
     /* 分组0: 帧率 (24p / 25·30p, 仅全幅合并采样显示) */
-    ui->lbl_hires_fps_title = make_label(ui->hires_modal_win, ZVP_TR("帧率时序", "Framerate", "Khung hình"), &zvp_font_zh18, ZVP_COLOR_TEXT_SUB);
+    ui->lbl_hires_fps_title = make_label(ui->hires_modal_win, ZVP_TR("帧率时序", "Framerate", "Tốc độ khung hình"), &zvp_font_zh18, ZVP_COLOR_TEXT_SUB);
     ui->hires_fps_row = lv_obj_create(ui->hires_modal_win);
     lv_obj_remove_style_all(ui->hires_fps_row);
     lv_obj_set_size(ui->hires_fps_row, 484, 40);
@@ -3424,7 +3424,7 @@ static void build_hires_modal(zvp_ui_t *ui, lv_obj_t *scr)
     ui->hires_fmt_btns[1] = make_hires_modal_btn(row_f, 238, "420", (1u << 8u) | 1u, &ui->hires_fmt_lbls[1]);
 
     /* 分组3: 码率 (50M / 100M / 150M / 200M) */
-    make_label(ui->hires_modal_win, ZVP_TR("码率", "Bitrate", "Bitrate"), &zvp_font_zh18, ZVP_COLOR_TEXT_SUB);
+    make_label(ui->hires_modal_win, ZVP_TR("码率", "Bitrate", "Tốc độ bit"), &zvp_font_zh18, ZVP_COLOR_TEXT_SUB);
     lv_obj_t *row_r = lv_obj_create(ui->hires_modal_win);
     lv_obj_remove_style_all(row_r);
     lv_obj_set_size(row_r, 484, 40);
@@ -5539,7 +5539,7 @@ void zvp_ui_refresh(zvp_ui_t *ui)
         for (uint32_t i = 0u; i < ZVP_OPENGATE_PAGE_OPT_COUNT; i++) {
             bool is_cur = ((uint32_t)rt->opengate.mode == i);
             set_badge_checked(ui->opengate_opt_badges[i], ui->opengate_opt_badge_lbls[i], is_cur,
-                              is_cur ? ZVP_TR("已选", "ON", "Bật") : ZVP_TR("未选", "--", "--"));
+                              is_cur ? ZVP_TR("已选", "ON", "Đã đặt") : ZVP_TR("未选", "--", "--"));
         }
         if (ui->lbl_opengate_status) {
             char ogst[160];
