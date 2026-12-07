@@ -110,7 +110,7 @@ Four ready-to-use test and calibration images are included directly under [`tool
 
 ## 📋 Feature Roadmap
 
-The main menu currently contains **10 entries**, with **Super Burst (`超级连拍`)** planned next alongside existing film color, sound, framing, calibration, zoom lever, oversampling, Open Gate, and touch features:
+The main menu currently contains **10 entries**, with **Super Burst (`超级连拍`)** and **[New UI](https://github.com/nolan2628/ZVE10-Astra-Public)** planned next alongside existing film color, sound, framing, calibration, zoom lever, oversampling, Open Gate, and touch features:
 
 | # | Menu Entry | Status | Description |
 | :---: | :--- | :---: | :--- |
@@ -125,6 +125,7 @@ The main menu currently contains **10 entries**, with **Super Burst (`超级连�
 | 9 | **USB Rec (`外录`)** | 🚧 Planned | Reserved menu slot; coming in a future update |
 | 10 | **Settings (`设置`)** | ✅ Ready | 5GHz Wi-Fi toggle (China Auto), C1 trigger mode, 180° flip adaptation, Native Menu/Fn touch toggle, and full safe reset |
 | — | **Super Burst (`超级连拍`)** | 🚧 Planned | High-speed continuous burst feature; in planning & development (roadmap item) |
+| — | **[New UI](https://github.com/nolan2628/ZVE10-Astra-Public)** | 🚧 In Development | Integrating New UI with Creator App support |
 
 ---
 
